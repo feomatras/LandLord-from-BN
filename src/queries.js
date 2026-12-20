@@ -120,6 +120,23 @@ async function deleteFlat(flatId) {
   await query('DELETE FROM flats WHERE id = ?', [flatId]);
 }
 
+async function updateFlatName(flatId, name) {
+  return queryOne('UPDATE flats SET name = ? WHERE id = ? RETURNING *', [name, flatId]);
+}
+
+// Deletes a flat together with its readings, tariffs, transactions, invites and tenant links.
+async function deleteFlatCascade(flatId) {
+  return db.transaction(() => {
+    query('DELETE FROM meter_readings WHERE flat_id = ?', [flatId]);
+    query('DELETE FROM tariff_history WHERE flat_id = ?', [flatId]);
+    query('DELETE FROM transactions WHERE flat_id = ?', [flatId]);
+    query('DELETE FROM invite_tokens WHERE flat_id = ?', [flatId]);
+    query('DELETE FROM users WHERE flat_id = ? AND role = ?', [flatId, 'tenant']);
+    query('UPDATE users SET selected_flat_id = NULL WHERE selected_flat_id = ?', [flatId]);
+    query('DELETE FROM flats WHERE id = ?', [flatId]);
+  })();
+}
+
 async function setRent(flatId, enabled, amount = 0) {
   await query(
     'UPDATE flats SET rent_enabled = ?, rent_amount = ? WHERE id = ?',
@@ -737,6 +754,123 @@ async function getOverviewStats() {
   };
 }
 
+// ---- Web app: landlord & tenant data ----
+
+async function getFlatTariffHistory(flatId, limit = 24) {
+  return queryAll(
+    `SELECT * FROM tariff_history WHERE flat_id = ?
+      ORDER BY effective_from DESC, id DESC LIMIT ?`,
+    [flatId, Math.min(Math.max(Number(limit) || 24, 1), 200)]
+  );
+}
+
+async function getFlatReadings(flatId, limit = 60) {
+  return queryAll(
+    `SELECT * FROM meter_readings WHERE flat_id = ?
+      ORDER BY month DESC, submitted_at DESC, id DESC LIMIT ?`,
+    [flatId, Math.min(Math.max(Number(limit) || 60, 1), 500)]
+  );
+}
+
+async function listTenantsForFlat(flatId) {
+  return queryAll(
+    `SELECT user_id, created_at, is_active, flat_id
+       FROM users
+      WHERE flat_id = ? AND role = 'tenant'
+      ORDER BY created_at DESC, user_id DESC`,
+    [flatId]
+  );
+}
+
+async function getActiveTenantInvite(flatId) {
+  return queryOne(
+    `SELECT * FROM invite_tokens
+      WHERE role = 'tenant' AND flat_id = ? AND used = 0
+        AND (expires_at IS NULL OR expires_at > ?)
+      ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [flatId, new Date().toISOString()]
+  );
+}
+
+async function listLandlordFlats(adminUserId, mk) {
+  const rows = await queryAll(
+    `SELECT f.*,
+            (SELECT COUNT(*) FROM users t WHERE t.flat_id = f.id AND t.role = 'tenant') AS tenant_count,
+            (SELECT COUNT(*) FROM users t2 WHERE t2.flat_id = f.id AND t2.role = 'tenant' AND t2.is_active = 1) AS active_tenant_count,
+            (SELECT COUNT(*) FROM meter_readings mr WHERE mr.flat_id = f.id AND mr.month = ?) AS month_readings_count
+       FROM flats f
+      WHERE f.admin_user_id = ?
+      ORDER BY f.id ASC`,
+    [mk, adminUserId]
+  );
+  return rows.map((row) => ({
+    ...row,
+    balance: round2(row.balance),
+    has_month_reading: row.month_readings_count > 0,
+  }));
+}
+
+async function listTransactionsForAdminFiltered(adminUserId, limit = 100, type = null, flatId = null) {
+  const where = ['f.admin_user_id = ?'];
+  const params = [adminUserId];
+  if (type) { where.push('t.type = ?'); params.push(type); }
+  if (flatId) { where.push('t.flat_id = ?'); params.push(flatId); }
+  params.push(Math.min(Math.max(Number(limit) || 100, 1), 500));
+  return queryAll(
+    `SELECT t.id, t.flat_id, t.month, t.amount, t.type, t.description, t.created_at,
+            f.name AS flat_name
+       FROM transactions t
+       JOIN flats f ON t.flat_id = f.id
+      WHERE ${where.join(' AND ')}
+      ORDER BY t.created_at DESC, t.id DESC
+      LIMIT ?`,
+    params
+  );
+}
+
+async function getLandlordOverviewStats(adminUserId, mk) {
+  const flatsRow = await queryOne(
+    `SELECT COUNT(*) AS flats_count,
+            COALESCE(SUM(CASE WHEN balance > 0 THEN balance ELSE 0 END), 0) AS total_debt,
+            COALESCE(SUM(CASE WHEN balance < 0 THEN -balance ELSE 0 END), 0) AS total_overpay
+       FROM flats WHERE admin_user_id = ?`,
+    [adminUserId]
+  );
+  const tenantsRow = await queryOne(
+    `SELECT COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN t.is_active = 1 THEN 1 ELSE 0 END), 0) AS active
+       FROM users t
+       JOIN flats f ON t.flat_id = f.id
+      WHERE f.admin_user_id = ? AND t.role = 'tenant'`,
+    [adminUserId]
+  );
+  const readingsRow = await queryOne(
+    `SELECT COUNT(DISTINCT mr.flat_id) AS count
+       FROM meter_readings mr
+       JOIN flats f ON mr.flat_id = f.id
+      WHERE f.admin_user_id = ? AND mr.month = ?`,
+    [adminUserId, mk]
+  );
+  const monthRow = await queryOne(
+    `SELECT COALESCE(SUM(CASE WHEN t.type = 'accrual' THEN t.amount ELSE 0 END), 0) AS accrued,
+            COALESCE(SUM(CASE WHEN t.type = 'payment' THEN -t.amount ELSE 0 END), 0) AS paid
+       FROM transactions t
+       JOIN flats f ON t.flat_id = f.id
+      WHERE f.admin_user_id = ? AND t.month = ?`,
+    [adminUserId, mk]
+  );
+  return {
+    flats_count: flatsRow ? flatsRow.flats_count : 0,
+    total_debt: flatsRow ? round2(flatsRow.total_debt) : 0,
+    total_overpay: flatsRow ? round2(flatsRow.total_overpay) : 0,
+    tenants_total: tenantsRow ? tenantsRow.total : 0,
+    tenants_active: tenantsRow ? tenantsRow.active : 0,
+    month_readings_flats: readingsRow ? readingsRow.count : 0,
+    month_accrued: monthRow ? round2(monthRow.accrued) : 0,
+    month_paid: monthRow ? round2(monthRow.paid) : 0,
+  };
+}
+
 // ---- Cleanup ----
 async function deleteUserAndData(userId) {
   const flats = await listFlatsForAdmin(userId);
@@ -821,4 +955,13 @@ module.exports = {
   revokeInviteToken,
   getOverviewStats,
   deleteUserAndData,
+  updateFlatName,
+  deleteFlatCascade,
+  getFlatTariffHistory,
+  getFlatReadings,
+  listTenantsForFlat,
+  getActiveTenantInvite,
+  listLandlordFlats,
+  listTransactionsForAdminFiltered,
+  getLandlordOverviewStats,
 };

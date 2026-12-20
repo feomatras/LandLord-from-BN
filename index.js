@@ -43,17 +43,23 @@ bot.use(async (ctx, next) => {
   return next();
 });
 
-// ---- Superadmin web panel ----
+// ---- Web app (Telegram Mini App) for all roles ----
 bot.command('panel', async (ctx) => {
   const user = await queries.getUser(ctx.from.id);
-  if (!user || user.role !== 'super_admin') {
-    return ctx.reply('Команда доступна только суперадминистратору.');
+  if (!user) return ctx.reply('Сначала зарегистрируйтесь: /start');
+  if (!user.is_active) {
+    return ctx.reply('⛔ Ваша учётная запись заблокирована. Обратитесь в поддержку /support.');
   }
   const url = getWebAppUrl();
   if (!url) {
-    return ctx.reply('Веб-панель пока недоступна: включите «Использовать домен» в настройках Bothost и обновите деплой.');
+    return ctx.reply('Веб-приложение пока недоступно: включите «Использовать домен» в настройках Bothost и обновите деплой.');
   }
-  return ctx.reply('🖥 Веб-панель суперадминистратора:', keyboards.panelKeyboard(url));
+  const intro = user.role === 'super_admin'
+    ? '🖥 Веб-панель суперадминистратора:'
+    : user.role === 'admin'
+      ? '📱 Приложение арендодателя:'
+      : '📱 Приложение арендатора:';
+  return ctx.reply(intro, keyboards.panelKeyboard(url, '📱 Открыть приложение'));
 });
 
 // ---- /start command ----
@@ -695,7 +701,7 @@ async function start() {
   await initSchema();
   await queries.initBotState(config.SETUP_KEY);
   setupScheduler(bot);
-  startWebServer();
+  startWebServer(bot);
   await bot.launch();
   console.log('[Bot] Started successfully');
 }

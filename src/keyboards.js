@@ -1,15 +1,25 @@
 // Telegram keyboard builders
 const { Markup } = require('telegraf');
+const { getWebAppUrl } = require('./webapp/url');
+
+// Reply-keyboard button that opens the Mini App directly (only when a public URL exists).
+function webAppButtonRow() {
+  const url = getWebAppUrl();
+  return url ? [Markup.button.webApp('📱 Приложение', url)] : null;
+}
 
 // New button labels are mapped to the legacy labels in BUTTON_ALIASES,
 // so users with an old cached keyboard keep working too.
 function adminMainMenu() {
-  return Markup.keyboard([
+  const rows = [
     ['💰 Платёж', '📥 Показания'],
     ['📜 История', '🏠 Квартиры'],
     ['⚙️ Тарифы', '🏷 Аренда'],
     ['🆘 Поддержка', '☰ Главное меню'],
-  ]).resize();
+  ];
+  const webRow = webAppButtonRow();
+  if (webRow) rows.unshift(webRow);
+  return Markup.keyboard(rows).resize();
 }
 
 function tariffsMenu() {
@@ -22,11 +32,14 @@ function tariffsMenu() {
 }
 
 function tenantMainMenu() {
-  return Markup.keyboard([
+  const rows = [
     ['📥 Передать показания', '💳 Баланс'],
     ['📊 Статистика', '🆘 Поддержка'],
     ['☰ Главное меню'],
-  ]).resize();
+  ];
+  const webRow = webAppButtonRow();
+  if (webRow) rows.unshift(webRow);
+  return Markup.keyboard(rows).resize();
 }
 
 function cancelKeyboard() {
@@ -48,9 +61,9 @@ const BUTTON_ALIASES = {
   '❌ Отмена': 'отмена',
 };
 
-function panelKeyboard(url) {
+function panelKeyboard(url, label = '🖥 Открыть панель') {
   return Markup.inlineKeyboard([
-    [Markup.button.webApp('🖥 Открыть панель', url)],
+    [Markup.button.webApp(label, url)],
   ]);
 }
 

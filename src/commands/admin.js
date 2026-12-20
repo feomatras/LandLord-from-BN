@@ -58,6 +58,7 @@ async function adminStart(ctx, user) {
     msg += `/pay — внести платёж (отрицательная сумма увеличивает долг)\n`;
     msg += `/submit или кнопка «Ввести показания» — ввести показания (если арендатор не в боте)\n`;
     msg += `/set_initial_readings <эл> <вода> <газ> — начальные показания\n`;
+    msg += `/panel — открыть веб-приложение (удобно с телефона)\n`;
     msg += `/cancel — отменить текущее действие\n`;
     msg += `/help — подробная инструкция`;
   }
@@ -101,6 +102,9 @@ async function adminHelp(ctx) {
   (баланс пересчитывается, арендатор получает уведомление)
 • /toggle_rent — включить/выключить учёт аренды
 • /set_rent <сумма> — установить сумму аренды
+
+📱 Веб-приложение:
+• /panel или кнопка «📱 Приложение» — квартиры, платежи, тарифы, показания, арендаторы и приглашения в одном окне
 
 📌 Подписка:
 • /subscribe — информация о подписке
@@ -325,7 +329,8 @@ function showAddFlatConfirmation(ctx, sess) {
 }
 
 async function createFlatFinal(ctx, user, sess, withTariffs) {
-  const flat = await queries.createFlat(sess.flatName, user.user_id, sess.initialBalance || 0);
+  // Start from zero: the initial balance is applied exactly once via the initial transaction below.
+  const flat = await queries.createFlat(sess.flatName, user.user_id, 0);
 
   // If initial balance is non-zero, create an initial transaction
   if (sess.initialBalance && Math.abs(sess.initialBalance) > 0.001) {

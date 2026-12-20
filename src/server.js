@@ -1,15 +1,37 @@
-// HTTP server for the superadmin web panel (Telegram Mini App).
+// HTTP server for the LandLord Telegram Mini App.
 // Runs in the same process as the bot and shares the SQLite connection.
+// Roles: super_admin (service panel), admin (landlord), tenant.
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const config = require('./config');
 const queries = require('./queries');
+const keyboards = require('./keyboards');
+const readingsLib = require('./webapp/readings');
+const { canManageFlat } = require('./auth');
 const { validateInitData } = require('./webapp/auth');
 const { getWebAppUrl } = require('./webapp/url');
-const { dateStrInTz } = require('./utils');
+const {
+  dateStrInTz,
+  monthKey,
+  parseDateInput,
+  toFirstDayOfMonth,
+  isCurrentOrFutureMonth,
+  round2,
+  parseNumber,
+  formatMoney,
+  formatDate,
+  balanceStatus,
+  parseDbDate,
+} = require('./utils');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const ALLOWED_TX_TYPES = ['accrual', 'payment', 'initial'];
+const TARIFF_FIELDS = [
+  'water', 'gas', 'tko', 'uk', 'caprepair',
+  'electricity_threshold1', 'electricity_tariff1',
+  'electricity_threshold2', 'electricity_tariff2', 'electricity_tariff3',
+];
 
 function isoToday() {
   return dateStrInTz(new Date(), config.TIMEZONE);
@@ -27,6 +49,26 @@ function parseMaxFlats(value) {
   return n;
 }
 
+// Non-negative number from JSON number or string ("12,5" is accepted).
+function parseNonNegative(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = typeof value === 'number' ? value : parseNumber(String(value));
+  if (n === null || !Number.isFinite(n) || n < 0) return null;
+  return n;
+}
+
+// Any finite number (used for balances, payments and readings).
+function parseFiniteNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = typeof value === 'number' ? value : parseNumber(String(value));
+  if (n === null || !Number.isFinite(n)) return null;
+  return n;
+}
+
+function clampLimit(value, fallback = 100, max = 500) {
+  return Math.min(Math.max(Number(value) || fallback, 1), max);
+}
+
 function subscriptionView(sub) {
   if (!sub) return null;
   const free = queries.isFreePlan(sub);
@@ -38,7 +80,156 @@ function subscriptionView(sub) {
   };
 }
 
-function createApp() {
+function inviteView(token) {
+  if (!token) return null;
+  return {
+    ...token,
+    link: `https://t.me/${config.BOT_USERNAME}?start=${token.token}`,
+  };
+}
+
+async function notifyUser(bot, userId, text) {
+  if (!bot || !userId) return;
+  const url = getWebAppUrl();
+  const extra = url ? keyboards.panelKeyboard(url, '📱 Открыть приложение') : undefined;
+  try {
+    await bot.telegram.sendMessage(userId, text, extra);
+  } catch (e) { /* user may have blocked the bot */ }
+}
+
+async function notifyFlatTenants(bot, flatId, text) {
+  if (!bot) return;
+  try {
+    const tenants = await queries.getTenantsForFlat(flatId);
+    for (const tenant of tenants) {
+      await notifyUser(bot, tenant.user_id, text);
+    }
+  } catch (e) { /* notifications must never break the API */ }
+}
+
+function requireRole(roles, message) {
+  return (req, res, next) => {
+    if (!req.dbUser) return res.status(401).json({ error: 'Требуется авторизация через Telegram.' });
+    if (!roles.includes(req.dbUser.role)) return res.status(403).json({ error: message });
+    if (!req.dbUser.is_active) return res.status(403).json({ error: 'Учётная запись заблокирована.' });
+    return next();
+  };
+}
+
+function buildReadingsContext(state) {
+  return {
+    month: state.month,
+    flat: {
+      id: state.flat.id,
+      name: state.flat.name,
+      rent_enabled: !!state.flat.rent_enabled,
+      rent_amount: state.flat.rent_amount,
+    },
+    tariff: state.tariff,
+    meters: state.required_meters.map((key) => ({
+      ...readingsLib.METER_INFO[key],
+      previous: Number(state.previous_readings[key]) || 0,
+    })),
+    previous_readings: state.previous_readings,
+    is_interval_month: state.is_interval_month,
+    existing_reading: state.existing_reading,
+    month_readings_count: state.month_readings.length,
+    can_submit: state.can_submit,
+    block_reason: state.block_reason,
+  };
+}
+
+// Merges tariff fields from the request body with the current tariff.
+function buildTariffData(body, current) {
+  const source = body && typeof body === 'object' ? body : {};
+  const merged = {
+    water: Number(current?.water) || 0,
+    electricity_threshold1: Number(current?.electricity_threshold1) || 150,
+    electricity_tariff1: Number(current?.electricity_tariff1) || 0,
+    electricity_threshold2: Number(current?.electricity_threshold2) || 800,
+    electricity_tariff2: Number(current?.electricity_tariff2) || 0,
+    electricity_tariff3: Number(current?.electricity_tariff3) || 0,
+    gas: Number(current?.gas) || 0,
+    tko: Number(current?.tko) || 0,
+    uk: Number(current?.uk) || 0,
+    caprepair: Number(current?.caprepair) || 0,
+  };
+
+  const electricityInput = [
+    'electricity_threshold1', 'electricity_tariff1',
+    'electricity_threshold2', 'electricity_tariff2', 'electricity_tariff3',
+  ].some((key) => source[key] !== undefined);
+
+  for (const field of TARIFF_FIELDS) {
+    if (source[field] !== undefined && source[field] !== null && source[field] !== '') {
+      const n = parseNonNegative(source[field]);
+      if (n === null) return { error: 'Тарифы должны быть неотрицательными числами.' };
+      merged[field] = n;
+    }
+  }
+
+  if (electricityInput) {
+    if (source.electricity_single === true) {
+      merged.electricity_threshold1 = 999999;
+      merged.electricity_threshold2 = 999999;
+      merged.electricity_tariff2 = 0;
+      merged.electricity_tariff3 = 0;
+    }
+    const tiered = merged.electricity_tariff2 > 0 || merged.electricity_tariff3 > 0;
+    if (tiered) {
+      if (!(merged.electricity_threshold1 < merged.electricity_threshold2)) {
+        return { error: 'Порог 1 должен быть меньше порога 2.' };
+      }
+    } else if (source.electricity_single === undefined
+      && (source.electricity_threshold1 === undefined || source.electricity_threshold2 === undefined)) {
+      // Single-rate tariff: thresholds are not used.
+      merged.electricity_threshold1 = 999999;
+      merged.electricity_threshold2 = 999999;
+    }
+  }
+
+  return { data: merged };
+}
+
+function tariffChangeMessage(flat, tariffType, oldTariff, newTariff, effectiveDate) {
+  const labels = {
+    water: 'Вода',
+    gas: 'Газ',
+    tko: 'ТКО',
+    uk: 'УК',
+    caprepair: 'Капремонт',
+    electricity: 'Электричество',
+  };
+  const label = labels[tariffType] || 'Тарифы';
+  let oldVal;
+  let newVal;
+  if (tariffType === 'electricity') {
+    oldVal = `тариф1=${oldTariff?.electricity_tariff1 || 0}, тариф2=${oldTariff?.electricity_tariff2 || 0}, тариф3=${oldTariff?.electricity_tariff3 || 0}`;
+    newVal = `тариф1=${newTariff.electricity_tariff1}, тариф2=${newTariff.electricity_tariff2}, тариф3=${newTariff.electricity_tariff3}`;
+  } else if (tariffType === 'all') {
+    oldVal = 'изменены условия начисления';
+    newVal = 'новые тарифы в приложении';
+  } else {
+    oldVal = `${oldTariff?.[tariffType] || 0} руб.`;
+    newVal = `${newTariff[tariffType] || 0} руб.`;
+  }
+
+  let msg = `🔔 Изменение тарифа: ${label}\n`;
+  msg += `Квартира: ${flat.name} (№${flat.id})\n`;
+  msg += `Дата начала: ${formatDate(effectiveDate)}\n`;
+  msg += `Старый тариф: ${oldVal}\n`;
+  msg += `Новый тариф: ${newVal}\n`;
+
+  const now = new Date();
+  const effective = new Date(effectiveDate);
+  const isCurrentMonth = effective.getFullYear() === now.getFullYear() && effective.getMonth() === now.getMonth();
+  if (isCurrentMonth) {
+    msg += '\n⚠️ Смена тарифа в текущем месяце. Показания до даты смены рассчитываются по старому тарифу.';
+  }
+  return msg;
+}
+
+function createApp(bot) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -85,7 +276,7 @@ function createApp() {
     res.json({ ok: true, webapp: config.WEBAPP_ENABLED, time: new Date().toISOString() });
   });
 
-  // ---- API auth: Telegram initData + super_admin role ----
+  // ---- API: Telegram initData authentication for all roles ----
   const api = express.Router();
   api.use(async (req, res, next) => {
     const raw = req.get('x-telegram-init-data') || '';
@@ -96,9 +287,6 @@ function createApp() {
     try {
       const user = await queries.getUser(parsed.user.id);
       if (!user) return res.status(403).json({ error: 'Пользователь не найден.' });
-      if (user.role !== 'super_admin') {
-        return res.status(403).json({ error: 'Доступ только для суперадминистратора.' });
-      }
       if (!user.is_active) {
         return res.status(403).json({ error: 'Учётная запись заблокирована.' });
       }
@@ -110,7 +298,7 @@ function createApp() {
     }
   });
 
-  // ---- Me ----
+  // ---- Me (any authenticated role) ----
   api.get('/me', (req, res) => {
     const tg = req.tgUser || {};
     res.json({
@@ -120,11 +308,17 @@ function createApp() {
       last_name: tg.last_name || '',
       username: tg.username || '',
       webapp_url: getWebAppUrl(),
+      support_contact: config.SUPPORT_CONTACT,
     });
   });
 
-  // ---- Overview ----
-  api.get('/overview', async (req, res, next) => {
+  // ============================================================
+  // Superadmin API (super_admin only) — keeps existing paths
+  // ============================================================
+  const superApi = express.Router();
+  superApi.use(requireRole(['super_admin'], 'Доступ только для суперадминистратора.'));
+
+  superApi.get('/overview', async (req, res, next) => {
     try {
       const stats = await queries.getOverviewStats();
       res.json(stats);
@@ -132,14 +326,14 @@ function createApp() {
   });
 
   // ---- Landlords ----
-  api.get('/landlords', async (req, res, next) => {
+  superApi.get('/landlords', async (req, res, next) => {
     try {
       const list = await queries.listLandlordsWithStats();
       res.json({ items: list });
     } catch (e) { next(e); }
   });
 
-  api.get('/landlords/:id', async (req, res, next) => {
+  superApi.get('/landlords/:id', async (req, res, next) => {
     try {
       const id = Number(req.params.id);
       const user = await queries.getUser(id);
@@ -164,7 +358,7 @@ function createApp() {
     } catch (e) { next(e); }
   });
 
-  api.patch('/landlords/:id/subscription', async (req, res, next) => {
+  superApi.patch('/landlords/:id/subscription', async (req, res, next) => {
     try {
       const id = Number(req.params.id);
       const user = await queries.getUser(id);
@@ -201,7 +395,7 @@ function createApp() {
   });
 
   // ---- Tenants ----
-  api.get('/tenants', async (req, res, next) => {
+  superApi.get('/tenants', async (req, res, next) => {
     try {
       const items = await queries.listTenantsDetailed();
       res.json({ items });
@@ -209,7 +403,7 @@ function createApp() {
   });
 
   // ---- Users: block / unblock / delete ----
-  api.patch('/users/:id/active', async (req, res, next) => {
+  superApi.patch('/users/:id/active', async (req, res, next) => {
     try {
       const id = Number(req.params.id);
       const target = await queries.getUser(id);
@@ -225,7 +419,7 @@ function createApp() {
     } catch (e) { next(e); }
   });
 
-  api.delete('/users/:id', async (req, res, next) => {
+  superApi.delete('/users/:id', async (req, res, next) => {
     try {
       const id = Number(req.params.id);
       const target = await queries.getUser(id);
@@ -247,14 +441,14 @@ function createApp() {
   });
 
   // ---- Flats ----
-  api.get('/flats', async (req, res, next) => {
+  superApi.get('/flats', async (req, res, next) => {
     try {
       const items = await queries.listFlatsDetailed();
       res.json({ items });
     } catch (e) { next(e); }
   });
 
-  api.get('/flats/:id', async (req, res, next) => {
+  superApi.get('/flats/:id', async (req, res, next) => {
     try {
       const detail = await queries.getFlatDetail(Number(req.params.id));
       if (!detail) return res.status(404).json({ error: 'Квартира не найдена.' });
@@ -263,13 +457,12 @@ function createApp() {
   });
 
   // ---- History ----
-  api.get('/history', async (req, res, next) => {
+  superApi.get('/history', async (req, res, next) => {
     try {
       const limit = Number(req.query.limit) || 100;
       const type = req.query.type ? String(req.query.type) : null;
       const flatId = req.query.flat_id ? Number(req.query.flat_id) : null;
-      const allowedTypes = ['accrual', 'payment', 'initial'];
-      if (type && !allowedTypes.includes(type)) {
+      if (type && !ALLOWED_TX_TYPES.includes(type)) {
         return res.status(400).json({ error: 'Неизвестный тип операции.' });
       }
       const items = await queries.listTransactionsDetailed(limit, type, flatId);
@@ -278,17 +471,14 @@ function createApp() {
   });
 
   // ---- Admin invites ----
-  api.get('/invites', async (req, res, next) => {
+  superApi.get('/invites', async (req, res, next) => {
     try {
-      const items = (await queries.listActiveAdminInvites()).map((t) => ({
-        ...t,
-        link: `https://t.me/${config.BOT_USERNAME}?start=${t.token}`,
-      }));
+      const items = (await queries.listActiveAdminInvites()).map(inviteView);
       res.json({ items });
     } catch (e) { next(e); }
   });
 
-  api.post('/invites', async (req, res, next) => {
+  superApi.post('/invites', async (req, res, next) => {
     try {
       let endDate = null;
       let maxFlats = null;
@@ -311,16 +501,11 @@ function createApp() {
       if (!maxFlats || maxFlats <= 1) endDate = null;
 
       const token = await queries.createInviteToken('admin', null, endDate, maxFlats);
-      return res.status(201).json({
-        invite: {
-          ...token,
-          link: `https://t.me/${config.BOT_USERNAME}?start=${token.token}`,
-        },
-      });
+      return res.status(201).json({ invite: inviteView(token) });
     } catch (e) { next(e); }
   });
 
-  api.delete('/invites/:id', async (req, res, next) => {
+  superApi.delete('/invites/:id', async (req, res, next) => {
     try {
       const id = Number(req.params.id);
       if (!Number.isInteger(id) || id < 1) {
@@ -331,10 +516,643 @@ function createApp() {
     } catch (e) { next(e); }
   });
 
+  // ============================================================
+  // Landlord API (admin)
+  // ============================================================
+  const landlordApi = express.Router();
+  landlordApi.use(requireRole(['admin', 'super_admin'], 'Раздел доступен только арендодателю.'));
+
+  async function getOwnedFlat(req, res) {
+    const flatId = Number(req.params.id);
+    if (!Number.isInteger(flatId) || flatId < 1) {
+      res.status(400).json({ error: 'Некорректный номер квартиры.' });
+      return null;
+    }
+    const flat = await queries.getFlat(flatId);
+    if (!flat || !canManageFlat(req.dbUser, flat)) {
+      res.status(404).json({ error: 'Квартира не найдена.' });
+      return null;
+    }
+    return flat;
+  }
+
+  async function ensureActiveSubscription(req, res) {
+    if (req.dbUser.role === 'super_admin') return true;
+    const sub = await queries.getSubscription(req.dbUser.user_id);
+    if (!sub || !queries.isSubscriptionActive(sub)) {
+      res.status(403).json({ error: 'Подписка истекла. Для восстановления доступа используйте /support в боте.' });
+      return false;
+    }
+    return true;
+  }
+
+  async function landlordSubscriptionPayload(user) {
+    if (user.role === 'super_admin') {
+      return {
+        subscription: { end_date: '9999-12-31', max_flats: 1000, active: true, free_plan: false },
+        flat_count: await queries.countFlatsForAdmin(user.user_id),
+        tenant_count: await queries.countTenantsForAdmin(user.user_id),
+      };
+    }
+    const sub = await queries.getSubscription(user.user_id);
+    return {
+      subscription: sub ? subscriptionView(sub) : null,
+      flat_count: await queries.countFlatsForAdmin(user.user_id),
+      tenant_count: await queries.countTenantsForAdmin(user.user_id),
+    };
+  }
+
+  // ---- Dashboard ----
+  landlordApi.get('/overview', async (req, res, next) => {
+    try {
+      const uid = req.dbUser.user_id;
+      const mk = monthKey();
+      const [subPayload, stats, flats, recent] = await Promise.all([
+        landlordSubscriptionPayload(req.dbUser),
+        queries.getLandlordOverviewStats(uid, mk),
+        queries.listLandlordFlats(uid, mk),
+        queries.listTransactionsForAdminFiltered(uid, 8),
+      ]);
+      res.json({
+        month: mk,
+        ...subPayload,
+        ...stats,
+        flats,
+        recent,
+      });
+    } catch (e) { next(e); }
+  });
+
+  landlordApi.get('/subscription', async (req, res, next) => {
+    try {
+      res.json(await landlordSubscriptionPayload(req.dbUser));
+    } catch (e) { next(e); }
+  });
+
+  // ---- Flats ----
+  landlordApi.get('/flats', async (req, res, next) => {
+    try {
+      const items = await queries.listLandlordFlats(req.dbUser.user_id, monthKey());
+      res.json({ items });
+    } catch (e) { next(e); }
+  });
+
+  landlordApi.post('/flats', async (req, res, next) => {
+    try {
+      if (!(await ensureActiveSubscription(req, res))) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const name = String(body.name || '').trim();
+      if (!name) return res.status(400).json({ error: 'Введите название квартиры.' });
+      if (name.length > 100) return res.status(400).json({ error: 'Название квартиры не должно превышать 100 символов.' });
+
+      if (req.dbUser.role !== 'super_admin') {
+        const sub = await queries.getSubscription(req.dbUser.user_id);
+        if (!sub || !queries.isSubscriptionActive(sub)) {
+          return res.status(403).json({ error: 'Подписка истекла. Для восстановления доступа используйте /support в боте.' });
+        }
+        const count = await queries.countFlatsForAdmin(req.dbUser.user_id);
+        if (count >= sub.max_flats) {
+          if (queries.isFreePlan(sub)) {
+            return res.status(400).json({ error: `Бесплатный тариф позволяет вести только ${queries.FREE_PLAN_MAX_FLATS} квартиру. Оформите подписку через /support для снятия ограничений.` });
+          }
+          return res.status(400).json({ error: `Превышен лимит квартир (${sub.max_flats}). Обратитесь к суперадминистратору через /support.` });
+        }
+      }
+
+      let initialBalance = 0;
+      if (body.initial_balance !== undefined && body.initial_balance !== null && body.initial_balance !== '') {
+        const n = parseFiniteNumber(body.initial_balance);
+        if (n === null) return res.status(400).json({ error: 'Начальный баланс должен быть числом.' });
+        initialBalance = round2(n);
+      }
+
+      let initialReadings = null;
+      if (body.initial_readings && typeof body.initial_readings === 'object') {
+        const elec = parseNonNegative(body.initial_readings.electricity);
+        const water = parseNonNegative(body.initial_readings.water);
+        const gas = parseNonNegative(body.initial_readings.gas);
+        if (elec === null || water === null || gas === null) {
+          return res.status(400).json({ error: 'Начальные показания должны быть неотрицательными числами.' });
+        }
+        initialReadings = { electricity: elec, water, gas };
+      }
+
+      let tariffData = null;
+      let rentEnabled = false;
+      let rentAmount = 0;
+      if (body.tariff && typeof body.tariff === 'object') {
+        const built = buildTariffData(body.tariff, null);
+        if (built.error) return res.status(400).json({ error: built.error });
+        tariffData = built.data;
+        if (body.rent_enabled !== undefined || body.rent_amount !== undefined) {
+          const rent = body.rent_amount === undefined || body.rent_amount === ''
+            ? 0
+            : parseNonNegative(body.rent_amount);
+          if (rent === null) return res.status(400).json({ error: 'Сумма аренды должна быть неотрицательным числом.' });
+          rentEnabled = body.rent_enabled !== undefined ? !!body.rent_enabled : rent > 0;
+          rentAmount = round2(rent);
+        }
+      }
+
+      // Start from zero: the initial balance is applied exactly once via the initial transaction.
+      const flat = await queries.createFlat(name, req.dbUser.user_id, 0);
+      if (initialBalance !== 0) {
+        await queries.createInitialBalanceTransaction(flat.id, initialBalance, req.dbUser.user_id);
+      }
+      if (tariffData) {
+        const firstDayStr = `${dateStrInTz(new Date(), config.TIMEZONE).slice(0, 7)}-01`;
+        await queries.createTariffRecord(flat.id, tariffData, firstDayStr);
+        if (rentEnabled) await queries.setRent(flat.id, true, rentAmount);
+      } else if (rentEnabled) {
+        await queries.setRent(flat.id, true, rentAmount);
+      }
+      if (initialReadings) {
+        await queries.setInitialReadings(flat.id, initialReadings.electricity, initialReadings.water, initialReadings.gas);
+      }
+      await queries.setSelectedFlat(req.dbUser.user_id, flat.id);
+      const fresh = await queries.getFlat(flat.id);
+      return res.status(201).json({ flat: fresh });
+    } catch (e) { next(e); }
+  });
+
+  landlordApi.get('/flats/:id', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      const mk = monthKey();
+      const [sub, currentTariff, tariffs, readings, transactions, tenants, invite, state] = await Promise.all([
+        req.dbUser.role === 'admin' ? queries.getSubscription(req.dbUser.user_id) : Promise.resolve(null),
+        queries.getCurrentTariff(flat.id),
+        queries.getFlatTariffHistory(flat.id, 24),
+        queries.getFlatReadings(flat.id, 60),
+        queries.listTransactionsDetailed(120, null, flat.id),
+        queries.listTenantsForFlat(flat.id),
+        queries.getActiveTenantInvite(flat.id),
+        readingsLib.getSubmissionState(flat.id, mk),
+      ]);
+
+      const activeTenants = tenants.filter((t) => t.is_active).length;
+      let submitBlockReason = state.block_reason;
+      let canSubmitReadings = state.can_submit;
+      if (activeTenants > 0) {
+        canSubmitReadings = false;
+        submitBlockReason = 'В квартире есть активные арендаторы — показания передают они.';
+      }
+
+      return res.json({
+        flat: { ...flat, balance: round2(flat.balance) },
+        subscription: subscriptionView(sub),
+        month: mk,
+        current_tariff: currentTariff,
+        tariffs,
+        readings,
+        transactions,
+        tenants,
+        active_tenant_count: activeTenants,
+        invite: inviteView(invite),
+        readings_context: {
+          ...buildReadingsContext(state),
+          can_submit: canSubmitReadings,
+          block_reason: submitBlockReason,
+        },
+      });
+    } catch (e) { next(e); }
+  });
+
+  landlordApi.patch('/flats/:id', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      if (!(await ensureActiveSubscription(req, res))) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+
+      if (body.name !== undefined) {
+        const name = String(body.name || '').trim();
+        if (!name) return res.status(400).json({ error: 'Название квартиры не может быть пустым.' });
+        if (name.length > 100) return res.status(400).json({ error: 'Название квартиры не должно превышать 100 символов.' });
+        await queries.updateFlatName(flat.id, name);
+      }
+
+      if (body.rent_enabled !== undefined || body.rent_amount !== undefined) {
+        let amount = Number(flat.rent_amount) || 0;
+        if (body.rent_amount !== undefined) {
+          const parsed = parseNonNegative(body.rent_amount);
+          if (parsed === null) return res.status(400).json({ error: 'Сумма аренды должна быть неотрицательным числом.' });
+          amount = round2(parsed);
+        }
+        const enabled = body.rent_enabled !== undefined ? !!body.rent_enabled : true;
+        await queries.setRent(flat.id, enabled, amount);
+      }
+
+      const fresh = await queries.getFlat(flat.id);
+      return res.json({ flat: { ...fresh, balance: round2(fresh.balance) } });
+    } catch (e) { next(e); }
+  });
+
+  landlordApi.delete('/flats/:id', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      if (!(await ensureActiveSubscription(req, res))) return;
+      const confirm = String(req.body && req.body.confirm !== undefined ? req.body.confirm : '').trim();
+      if (confirm !== String(flat.id) && confirm !== flat.name) {
+        return res.status(400).json({ error: 'Подтверждение не совпадает. Введите название квартиры для удаления.' });
+      }
+      await queries.deleteFlatCascade(flat.id);
+      return res.json({ deleted: flat.id });
+    } catch (e) { next(e); }
+  });
+
+  // ---- Payments & history ----
+  landlordApi.post('/flats/:id/payments', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      if (!(await ensureActiveSubscription(req, res))) return;
+      const amount = parseFiniteNumber(req.body && req.body.amount);
+      if (amount === null) return res.status(400).json({ error: 'Введите сумму платежа числом.' });
+      const rounded = round2(amount);
+      if (Math.round(rounded * 100) === 0) {
+        return res.status(400).json({ error: 'Сумма должна быть отлична от нуля.' });
+      }
+      const transaction = await queries.createPayment(flat.id, monthKey(), rounded, req.dbUser.user_id);
+      const balance = await queries.getBalance(flat.id);
+      const tenantMsg = rounded > 0
+        ? `💰 Внесён платёж на сумму ${formatMoney(rounded)}.\n${balanceStatus(balance)}`
+        : `📌 Арендодатель увеличил долг на ${formatMoney(-rounded)}.\n${balanceStatus(balance)}`;
+      await notifyFlatTenants(bot, flat.id, tenantMsg);
+      return res.status(201).json({ transaction, balance });
+    } catch (e) { next(e); }
+  });
+
+  landlordApi.delete('/transactions/:id', async (req, res, next) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Некорректный ID операции.' });
+      const txn = await queries.getTransactionById(id);
+      if (!txn || txn.type !== 'payment') return res.status(404).json({ error: 'Платёж не найден.' });
+      const flat = await queries.getFlat(txn.flat_id);
+      if (!flat || !canManageFlat(req.dbUser, flat)) return res.status(404).json({ error: 'Платёж не найден.' });
+      if (!(await ensureActiveSubscription(req, res))) return;
+      const deleted = await queries.deletePayment(id);
+      if (!deleted) return res.status(404).json({ error: 'Платёж уже удалён.' });
+      const balance = await queries.getBalance(flat.id);
+      const d = parseDbDate(deleted.created_at);
+      const date = d && !isNaN(d) ? d.toLocaleDateString('ru-RU', { timeZone: config.TIMEZONE || 'Europe/Moscow' }) : '';
+      const what = Number(deleted.amount) < 0
+        ? `платёж на сумму ${formatMoney(-deleted.amount)}`
+        : `корректировка долга на ${formatMoney(deleted.amount)}`;
+      await notifyFlatTenants(bot, flat.id, `🗑 Арендодатель удалил ${what} от ${date}.\n${balanceStatus(balance)}`);
+      return res.json({ deleted: id, balance });
+    } catch (e) { next(e); }
+  });
+
+  landlordApi.get('/history', async (req, res, next) => {
+    try {
+      const type = req.query.type ? String(req.query.type) : null;
+      if (type && !ALLOWED_TX_TYPES.includes(type)) {
+        return res.status(400).json({ error: 'Неизвестный тип операции.' });
+      }
+      const flatId = req.query.flat_id ? Number(req.query.flat_id) : null;
+      if (flatId) {
+        const flat = await queries.getFlat(flatId);
+        if (!flat || !canManageFlat(req.dbUser, flat)) {
+          return res.status(404).json({ error: 'Квартира не найдена.' });
+        }
+      }
+      const items = await queries.listTransactionsForAdminFiltered(
+        req.dbUser.user_id,
+        clampLimit(req.query.limit, 100, 500),
+        type,
+        flatId
+      );
+      return res.json({ items });
+    } catch (e) { next(e); }
+  });
+
+  // ---- Tariffs ----
+  landlordApi.post('/flats/:id/tariff', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      if (!(await ensureActiveSubscription(req, res))) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+
+      let effectiveDate;
+      if (body.effective_from) {
+        const raw = String(body.effective_from).trim();
+        const isoDate = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : parseDateInput(raw);
+        if (!isoDate || !isValidIsoDate(isoDate)) {
+          return res.status(400).json({ error: 'Некорректная дата начала действия тарифа.' });
+        }
+        effectiveDate = toFirstDayOfMonth(isoDate);
+      } else {
+        effectiveDate = `${dateStrInTz(new Date(), config.TIMEZONE).slice(0, 7)}-01`;
+      }
+      if (!isCurrentOrFutureMonth(effectiveDate)) {
+        return res.status(400).json({ error: 'Дата не может быть раньше первого числа текущего месяца.' });
+      }
+
+      const currentTariff = await queries.getCurrentTariff(flat.id);
+      const built = buildTariffData(body, currentTariff);
+      if (built.error) return res.status(400).json({ error: built.error });
+
+      const saved = await queries.createTariffRecord(flat.id, built.data, effectiveDate);
+      const msg = tariffChangeMessage(flat, 'all', currentTariff, built.data, effectiveDate);
+      await notifyFlatTenants(bot, flat.id, msg);
+      return res.status(201).json({ tariff: saved });
+    } catch (e) { next(e); }
+  });
+
+  // ---- Rent ----
+  landlordApi.put('/flats/:id/rent', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      if (!(await ensureActiveSubscription(req, res))) return;
+      const enabled = !!(req.body && req.body.rent_enabled);
+      const rawAmount = req.body && req.body.rent_amount !== undefined ? req.body.rent_amount : 0;
+      const amount = parseNonNegative(rawAmount);
+      if (amount === null) return res.status(400).json({ error: 'Сумма аренды должна быть неотрицательным числом.' });
+      await queries.setRent(flat.id, enabled, round2(amount));
+      const fresh = await queries.getFlat(flat.id);
+      return res.json({ flat: { ...fresh, balance: round2(fresh.balance) } });
+    } catch (e) { next(e); }
+  });
+
+  // ---- Initial readings (baseline for the previous month) ----
+  landlordApi.put('/flats/:id/readings/initial', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      if (!(await ensureActiveSubscription(req, res))) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const electricity = parseNonNegative(body.electricity);
+      const water = parseNonNegative(body.water);
+      const gas = parseNonNegative(body.gas);
+      if (electricity === null || water === null || gas === null) {
+        return res.status(400).json({ error: 'Все значения должны быть неотрицательными числами.' });
+      }
+      const saved = await queries.setInitialReadings(flat.id, electricity, water, gas);
+      return res.json({ reading: saved });
+    } catch (e) { next(e); }
+  });
+
+  // ---- Submit readings on behalf of a flat without active tenants ----
+  landlordApi.post('/flats/:id/readings', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      if (!(await ensureActiveSubscription(req, res))) return;
+      const activeTenants = await queries.getTenantsForFlat(flat.id);
+      if (activeTenants.length > 0) {
+        return res.status(400).json({ error: 'В этой квартире есть активные арендаторы. Они должны самостоятельно передавать показания.' });
+      }
+      try {
+        const result = await readingsLib.submitReadings({
+          flatId: flat.id,
+          values: req.body || {},
+          submittedBy: req.dbUser.user_id,
+        });
+        return res.status(201).json({ ok: true, ...result });
+      } catch (e) {
+        if (e instanceof readingsLib.InputError) return res.status(400).json({ error: e.message });
+        throw e;
+      }
+    } catch (e) { next(e); }
+  });
+
+  // ---- Invite tenant ----
+  landlordApi.post('/flats/:id/invite', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      if (!(await ensureActiveSubscription(req, res))) return;
+
+      if (req.dbUser.role !== 'super_admin') {
+        const sub = await queries.getSubscription(req.dbUser.user_id);
+        if (queries.isFreePlan(sub)) {
+          const tenantCount = await queries.countTenantsForAdmin(req.dbUser.user_id);
+          if (tenantCount >= queries.FREE_PLAN_MAX_TENANTS) {
+            return res.status(400).json({ error: `Бесплатный тариф позволяет пригласить не более ${queries.FREE_PLAN_MAX_TENANTS} арендатора. Оформите подписку через /support для снятия ограничений.` });
+          }
+        }
+      }
+
+      // Only the newest invite link for the flat stays valid.
+      await queries.invalidateInviteTokens('tenant', flat.id);
+      const token = await queries.createInviteToken('tenant', flat.id);
+      return res.status(201).json({ invite: inviteView(token) });
+    } catch (e) { next(e); }
+  });
+
+  // ---- Tenants ----
+  landlordApi.get('/tenants', async (req, res, next) => {
+    try {
+      const items = await queries.listTenantsForAdmin(req.dbUser.user_id);
+      res.json({ items });
+    } catch (e) { next(e); }
+  });
+
+  landlordApi.delete('/tenants/:id', async (req, res, next) => {
+    try {
+      if (!(await ensureActiveSubscription(req, res))) return;
+      const targetId = Number(req.params.id);
+      if (!Number.isInteger(targetId) || targetId < 1) {
+        return res.status(400).json({ error: 'Некорректный ID арендатора.' });
+      }
+      const target = await queries.getUser(targetId);
+      if (!target || target.role !== 'tenant') {
+        return res.status(404).json({ error: 'Арендатор не найден.' });
+      }
+      const flat = target.flat_id ? await queries.getFlat(target.flat_id) : null;
+      if (!flat || !canManageFlat(req.dbUser, flat)) {
+        return res.status(403).json({ error: 'Этот арендатор не принадлежит вашим квартирам.' });
+      }
+      await queries.deleteUser(targetId);
+      return res.json({ deleted: targetId });
+    } catch (e) { next(e); }
+  });
+
+  api.use('/landlord', landlordApi);
+
+  // ============================================================
+  // Tenant API (tenant)
+  // ============================================================
+  const tenantApi = express.Router();
+  tenantApi.use(requireRole(['tenant'], 'Раздел доступен только арендатору.'));
+
+  async function getTenantFlat(req, res) {
+    const flatId = req.dbUser.flat_id;
+    if (!flatId) {
+      res.status(404).json({ error: 'Квартира не найдена. Обратитесь к арендодателю.' });
+      return null;
+    }
+    const flat = await queries.getFlat(flatId);
+    if (!flat) {
+      res.status(404).json({ error: 'Квартира не найдена. Обратитесь к арендодателю.' });
+      return null;
+    }
+    return flat;
+  }
+
+  tenantApi.get('/overview', async (req, res, next) => {
+    try {
+      const flat = await getTenantFlat(req, res);
+      if (!flat) return;
+      const mk = monthKey();
+      const [balance, latestReadings, transactions, state] = await Promise.all([
+        queries.getBalance(flat.id),
+        queries.getLatestReadings(flat.id),
+        queries.getTransactions(flat.id, 8),
+        readingsLib.getSubmissionState(flat.id, mk),
+      ]);
+      return res.json({
+        flat: {
+          id: flat.id,
+          name: flat.name,
+          rent_enabled: !!flat.rent_enabled,
+          rent_amount: Number(flat.rent_amount) || 0,
+          created_at: flat.created_at,
+        },
+        balance,
+        month: mk,
+        latest_readings: latestReadings || null,
+        current_reading: state.existing_reading,
+        month_readings_count: state.month_readings.length,
+        is_interval_month: state.is_interval_month,
+        tariff: state.tariff,
+        meters: state.required_meters.map((key) => ({
+          ...readingsLib.METER_INFO[key],
+          previous: Number(state.previous_readings[key]) || 0,
+        })),
+        previous_readings: state.previous_readings,
+        can_submit: state.can_submit,
+        block_reason: state.block_reason,
+        landlord_subscription_active: state.landlord_subscription_active,
+        recent: transactions,
+      });
+    } catch (e) { next(e); }
+  });
+
+  tenantApi.get('/readings', async (req, res, next) => {
+    try {
+      const flat = await getTenantFlat(req, res);
+      if (!flat) return;
+      const state = await readingsLib.getSubmissionState(flat.id, monthKey());
+      const balance = await queries.getBalance(flat.id);
+      return res.json({
+        ...buildReadingsContext(state),
+        balance,
+      });
+    } catch (e) { next(e); }
+  });
+
+  tenantApi.post('/readings', async (req, res, next) => {
+    try {
+      const flat = await getTenantFlat(req, res);
+      if (!flat) return;
+
+      // Same rule as the bot: submission is blocked when the landlord's subscription has expired.
+      if (flat.admin_user_id) {
+        const sub = await queries.getSubscription(flat.admin_user_id);
+        if (sub && !queries.isSubscriptionActive(sub)) {
+          return res.status(403).json({ error: 'Передача показаний недоступна — подписка арендодателя истекла. Обратитесь к арендодателю.' });
+        }
+      }
+
+      let result;
+      try {
+        result = await readingsLib.submitReadings({
+          flatId: flat.id,
+          values: req.body || {},
+          submittedBy: req.dbUser.user_id,
+        });
+      } catch (e) {
+        if (e instanceof readingsLib.InputError) return res.status(400).json({ error: e.message });
+        throw e;
+      }
+
+      if (flat.admin_user_id) {
+        const adminMsg = `📋 Новые показания от арендатора\n`
+          + `Квартира: ${flat.name} (№${flat.id})\n`
+          + `Месяц: ${result.month}\n\n`
+          + `Детализация:\n${result.description}\n\n`
+          + `Итого начислено: ${formatMoney(result.total)}\n`
+          + `Текущий баланс: ${formatMoney(result.balance)}`;
+        await notifyUser(bot, flat.admin_user_id, adminMsg);
+      }
+
+      return res.status(201).json({ ok: true, ...result });
+    } catch (e) { next(e); }
+  });
+
+  tenantApi.get('/history', async (req, res, next) => {
+    try {
+      const flat = await getTenantFlat(req, res);
+      if (!flat) return;
+      const type = req.query.type ? String(req.query.type) : null;
+      if (type && !ALLOWED_TX_TYPES.includes(type)) {
+        return res.status(400).json({ error: 'Неизвестный тип операции.' });
+      }
+      const limit = clampLimit(req.query.limit, 100, 300);
+      const [items, balance] = await Promise.all([
+        queries.listTransactionsDetailed(limit, type, flat.id),
+        queries.getBalance(flat.id),
+      ]);
+      return res.json({ items, balance });
+    } catch (e) { next(e); }
+  });
+
+  tenantApi.get('/tariffs', async (req, res, next) => {
+    try {
+      const flat = await getTenantFlat(req, res);
+      if (!flat) return;
+      const [balance, currentTariff, tariffs, readings, latestReadings] = await Promise.all([
+        queries.getBalance(flat.id),
+        queries.getCurrentTariff(flat.id),
+        queries.getFlatTariffHistory(flat.id, 24),
+        queries.getFlatReadings(flat.id, 36),
+        queries.getLatestReadings(flat.id),
+      ]);
+      return res.json({
+        flat: {
+          id: flat.id,
+          name: flat.name,
+          rent_enabled: !!flat.rent_enabled,
+          rent_amount: Number(flat.rent_amount) || 0,
+          created_at: flat.created_at,
+        },
+        balance,
+        current_tariff: currentTariff,
+        tariffs,
+        readings,
+        latest_readings: latestReadings || null,
+      });
+    } catch (e) { next(e); }
+  });
+
+  api.use('/tenant', tenantApi);
+
+  // Unknown role-specific API routes must be JSON 404, not a superadmin 403.
+  api.use(['/landlord', '/tenant'], (req, res) => {
+    res.status(404).json({ error: 'Метод API не найден.' });
+  });
+
+  // Superadmin routes keep their original /api/* paths; mounted last so the
+  // super_admin guard does not intercept /api/landlord/* and /api/tenant/*.
+  api.use(superApi);
+
+  // Mount the authenticated API router (all role routers live inside it).
   app.use('/api', api);
 
   // Unknown API route -> JSON 404 (never SPA HTML)
   app.use('/api', (req, res) => res.status(404).json({ error: 'Метод API не найден.' }));
+  app.use('/api', (err, req, res, next) => { // eslint-disable-line no-unused-vars
+    console.error('[API Error]', err && err.message ? err.message : err);
+    if (res.headersSent) return;
+    res.status(500).json({ error: 'Внутренняя ошибка сервера.' });
+  });
 
   // ---- Static Mini App ----
   if (fs.existsSync(PUBLIC_DIR)) {
@@ -360,12 +1178,12 @@ function createApp() {
 
 let httpServer = null;
 
-function startWebServer() {
+function startWebServer(bot) {
   if (!config.WEBAPP_ENABLED) {
     console.log('[Web] Disabled by WEBAPP_ENABLED');
     return null;
   }
-  const app = createApp();
+  const app = createApp(bot);
   httpServer = app.listen(config.PORT, '0.0.0.0', () => {
     console.log(`[Web] Listening on 0.0.0.0:${config.PORT}`);
     const url = getWebAppUrl();
