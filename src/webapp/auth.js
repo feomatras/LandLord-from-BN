@@ -10,9 +10,8 @@ function parseInitData(raw) {
   const hash = params.get('hash');
   if (!hash) return null;
 
-  // `signature` is used by the separate Ed25519 flow and must not be part of the HMAC check.
+  // Include every field except `hash` (including `signature`, if present) in the HMAC check.
   params.delete('hash');
-  params.delete('signature');
 
   const pairs = [];
   for (const [key, value] of params.entries()) pairs.push([key, value]);
