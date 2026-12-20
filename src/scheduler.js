@@ -1,7 +1,8 @@
 // Scheduler: cron-based reminders and notifications
 const cron = require('node-cron');
 const queries = require('./queries');
-const { formatMoney, formatMoneyShort, monthKey, prevMonthKey } = require('./utils');
+const config = require('./config');
+const { formatMoney, formatMoneyShort, monthKey, prevMonthKey, dateStrInTz } = require('./utils');
 const keyboards = require('./keyboards');
 const { calculateFixedOnlyAccrual, buildAccrualDescription } = require('./billing');
 
@@ -25,11 +26,6 @@ function setupScheduler(bot) {
   // 8th at 10:00 — payment reminders
   cron.schedule('0 10 8 * *', async () => {
     await remindAboutPayment(bot);
-  }, { timezone: 'Europe/Moscow' });
-
-  // Daily check: trial expiry notifications + expired subscriptions cleanup
-  cron.schedule('0 9 * * *', async () => {
-    await notifyTrialExpiry(bot);
   }, { timezone: 'Europe/Moscow' });
 
   // Daily check for expired subscriptions data deletion
@@ -158,44 +154,9 @@ async function remindAboutPayment(bot) {
   }
 }
 
-async function notifyTrialExpiry(bot) {
-  const subs = await queries.listAllSubscriptions();
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  for (const sub of subs) {
-    if (!queries.isTrialSubscription(sub)) continue;
-    const endDate = new Date(sub.end_date);
-    endDate.setHours(0, 0, 0, 0);
-    const diffDays = Math.round((endDate - today) / (1000 * 60 * 60 * 24));
-
-    if (diffDays === 3) {
-      try {
-        await bot.telegram.sendMessage(
-          sub.admin_user_id,
-          `⏳ Ваш пробный период заканчивается через 3 дня.\n` +
-          `Чтобы продолжить пользоваться ботом, оформите подписку.\n` +
-          `Используйте команду /support, чтобы связаться с администратором.`
-        );
-      } catch (e) { /* ignore */ }
-    }
-
-    if (diffDays === 0) {
-      try {
-        await bot.telegram.sendMessage(
-          sub.admin_user_id,
-          `⚠️ Ваш пробный период завершён.\n` +
-          `Доступны только просмотр статистики и связь с поддержкой (/support).\n` +
-          `Для оформления подписки используйте /support.`
-        );
-      } catch (e) { /* ignore */ }
-    }
-  }
-}
-
 async function cleanupExpiredSubscriptions(bot) {
   const subs = await queries.listAllSubscriptions();
-  const today = new Date().toISOString().split('T')[0];
+  const today = dateStrInTz(new Date(), config.TIMEZONE);
   for (const sub of subs) {
     if (sub.deletion_scheduled_at && sub.deletion_scheduled_at < today) {
       if (!queries.isSubscriptionActive(sub)) {

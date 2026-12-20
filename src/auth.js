@@ -20,6 +20,14 @@ function isSuperAdmin(user) {
   return user && user.role === 'super_admin';
 }
 
+// A flat can be managed by its owner; super_admin may act on any flat.
+// Used as a second line of defense against a stale/foreign selected_flat_id.
+function canManageFlat(user, flat) {
+  if (!user || !flat) return false;
+  if (user.role === 'super_admin') return true;
+  return flat.admin_user_id === user.user_id;
+}
+
 function isTenantAccessValid(user) {
   if (!user) return false;
   if (user.role !== 'tenant') return true;
@@ -36,6 +44,7 @@ module.exports = {
   isTenant,
   isAdmin,
   isSuperAdmin,
+  canManageFlat,
   isTenantAccessValid,
   checkSubscriptionActive,
 };

@@ -6,12 +6,13 @@
   "type": "commonjs",
   "scripts": {
     "start": "node index.js",
-    "build": "node -c index.js && echo \"Build OK\"",
+    "build": "node --check index.js && echo \"Build OK\"",
     "backup": "node scripts/backup.js"
   },
   "dependencies": {
     "better-sqlite3": "^11.3.0",
     "dotenv": "^16.4.5",
+    "express": "^4.21.2",
     "node-cron": "^3.0.3",
     "telegraf": "^4.16.3"
   }

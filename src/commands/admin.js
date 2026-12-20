@@ -14,11 +14,13 @@ const {
   toFirstDayOfMonth,
   balanceStatus,
   parseDbDate,
+  dateStrInTz,
 } = require('../utils');
 const { Markup } = require('telegraf');
 const keyboards = require('../keyboards');
 const session = require('../session');
 const config = require('../config');
+const { canManageFlat } = require('../auth');
 
 // /start for admin
 async function adminStart(ctx, user) {
@@ -26,6 +28,7 @@ async function adminStart(ctx, user) {
   let selectedFlat = null;
   if (user.selected_flat_id) {
     selectedFlat = await queries.getFlat(user.selected_flat_id);
+    if (selectedFlat && !canManageFlat(user, selectedFlat)) selectedFlat = null;
   }
   if (!selectedFlat && flats.length > 0) {
     selectedFlat = flats[0];
@@ -122,8 +125,8 @@ async function addFlat(ctx, user) {
     }
     const count = await queries.countFlatsForAdmin(user.user_id);
     if (count >= sub.max_flats) {
-      if (queries.isTrialSubscription(sub)) {
-        return ctx.reply('Пробный период позволяет только 1 квартиру. Оформите подписку для снятия ограничений.');
+      if (queries.isFreePlan(sub)) {
+        return ctx.reply(`Бесплатный тариф позволяет вести только ${queries.FREE_PLAN_MAX_FLATS} квартиру. Оформите подписку через /support для снятия ограничений.`);
       }
       return ctx.reply(`Превышен лимит квартир (${sub.max_flats}). Обратитесь к суперадминистратору через /support.`);
     }
@@ -330,9 +333,7 @@ async function createFlatFinal(ctx, user, sess, withTariffs) {
   }
 
   if (withTariffs && sess.tariffData) {
-    const now = new Date();
-    const firstDay = new Date(now.getFullYear(), now.getMonth(), 1);
-    const firstDayStr = firstDay.toISOString().split('T')[0];
+    const firstDayStr = `${dateStrInTz(new Date(), config.TIMEZONE).slice(0, 7)}-01`;
     await queries.createTariffRecord(flat.id, sess.tariffData, firstDayStr);
 
     // Set rent if specified
@@ -456,6 +457,7 @@ async function stats(ctx, user) {
   const flatId = user.selected_flat_id;
   if (!flatId) return ctx.reply('Сначала выберите квартиру: /select_flat <номер>');
   const flat = await queries.getFlat(flatId);
+  if (!flat || !canManageFlat(user, flat)) return ctx.reply('Квартира не найдена.');
   const tariff = await queries.getCurrentTariff(flatId);
   const readings = await queries.getLatestReadings(flatId);
   const balance = await queries.getBalance(flatId);
@@ -488,17 +490,24 @@ async function stats(ctx, user) {
 async function inviteTenant(ctx, user) {
   const flatId = user.selected_flat_id;
   if (!flatId) return ctx.reply('Сначала выберите квартиру: /select_flat <номер>');
+  const flat = await queries.getFlat(flatId);
+  if (!flat || !canManageFlat(user, flat)) return ctx.reply('Квартира не найдена.');
 
   if (user.role !== 'super_admin') {
     const sub = await queries.getSubscription(user.user_id);
-    if (queries.isTrialSubscription(sub)) {
+    if (!sub || !queries.isSubscriptionActive(sub)) {
+      return ctx.reply('Ваша подписка истекла. Для восстановления доступа используйте /support.');
+    }
+    if (queries.isFreePlan(sub)) {
       const tenantCount = await queries.countTenantsForAdmin(user.user_id);
-      if (tenantCount >= 2) {
-        return ctx.reply('Пробный период позволяет пригласить не более 2 арендаторов. Оформите подписку для снятия ограничений.');
+      if (tenantCount >= queries.FREE_PLAN_MAX_TENANTS) {
+        return ctx.reply(`Бесплатный тариф позволяет пригласить не более ${queries.FREE_PLAN_MAX_TENANTS} арендатора. Оформите подписку через /support для снятия ограничений.`);
       }
     }
   }
 
+  // Only the newest invite link should stay valid.
+  await queries.invalidateInviteTokens('tenant', flatId);
   const token = await queries.createInviteToken('tenant', flatId);
   const link = `https://t.me/${config.BOT_USERNAME}?start=${token.token}`;
   let msg = `🔗 Ссылка-приглашение для арендатора:\n${link}\n\n`;
@@ -572,6 +581,7 @@ async function toggleRent(ctx, user) {
   const flatId = user.selected_flat_id;
   if (!flatId) return ctx.reply('Сначала выберите квартиру.');
   const flat = await queries.getFlat(flatId);
+  if (!flat || !canManageFlat(user, flat)) return ctx.reply('Квартира не найдена.');
   const newState = !flat.rent_enabled;
   await queries.setRent(flatId, newState, flat.rent_amount);
   await ctx.reply(`Учёт аренды ${newState ? 'включён' : 'выключен'} для квартиры «${flat.name}».${newState ? ' Установите сумму: /set_rent <сумма>' : ''}`);
@@ -581,6 +591,8 @@ async function toggleRent(ctx, user) {
 async function setRent(ctx, user) {
   const flatId = user.selected_flat_id;
   if (!flatId) return ctx.reply('Сначала выберите квартиру.');
+  const flat = await queries.getFlat(flatId);
+  if (!flat || !canManageFlat(user, flat)) return ctx.reply('Квартира не найдена.');
   const amount = parseNumber(ctx.message.text.replace(/^\/set_rent\s*/i, '').trim());
   if (amount === null || amount < 0) return ctx.reply('Укажите корректную сумму: /set_rent <сумма>');
   await queries.setRent(flatId, true, round2(amount));
@@ -607,6 +619,8 @@ async function pay(ctx, user) {
 async function setInitialReadings(ctx, user) {
   const flatId = user.selected_flat_id;
   if (!flatId) return ctx.reply('Сначала выберите квартиру.');
+  const flat = await queries.getFlat(flatId);
+  if (!flat || !canManageFlat(user, flat)) return ctx.reply('Квартира не найдена.');
   const parts = ctx.message.text.split(/\s+/).slice(1);
   if (parts.length < 3) {
     return ctx.reply('Использование: /set_initial_readings <электричество> <вода> <газ>');
@@ -742,6 +756,7 @@ async function handleTariffChange(ctx, user, tariffType) {
   const flatId = user.selected_flat_id;
   if (!flatId) return ctx.reply('Сначала выберите квартиру.');
   const flat = await queries.getFlat(flatId);
+  if (!flat || !canManageFlat(user, flat)) return ctx.reply('Квартира не найдена.');
   const tariff = await queries.getCurrentTariff(flatId);
 
   session.setSession(user.user_id, {

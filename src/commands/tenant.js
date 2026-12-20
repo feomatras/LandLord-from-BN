@@ -17,6 +17,7 @@ const {
 } = require('../billing');
 const keyboards = require('../keyboards');
 const session = require('../session');
+const { canManageFlat } = require('../auth');
 
 async function tenantStart(ctx, user) {
   const flat = await queries.getFlat(user.flat_id);
@@ -89,6 +90,7 @@ async function submitReadings(ctx, user, bot) {
   }
   const flat = await queries.getFlat(flatId);
   if (!flat) return ctx.reply('Квартира не найдена.');
+  if (isLandlord && !canManageFlat(user, flat)) return ctx.reply('Квартира не найдена.');
 
   // Block submission if landlord's subscription has expired
   if (flat.admin_user_id) {

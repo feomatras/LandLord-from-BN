@@ -14,6 +14,8 @@ const superCmd = require('./src/commands/superadmin');
 const supportCmd = require('./src/commands/support');
 const { setupScheduler } = require('./src/scheduler');
 const { initSchema } = require('./src/schema');
+const { startWebServer, stopWebServer } = require('./src/server');
+const { getWebAppUrl } = require('./src/webapp/url');
 
 if (!config.BOT_TOKEN) {
   console.error('BOT_TOKEN is required. Set it in .env');
@@ -26,6 +28,33 @@ if (!config.SETUP_KEY) {
 }
 
 const bot = new Telegraf(config.BOT_TOKEN);
+
+// Blocked users cannot interact with the bot until unblocked (also enforced in the web panel).
+bot.use(async (ctx, next) => {
+  const uid = ctx.from && ctx.from.id;
+  if (!uid) return next();
+  try {
+    const u = await queries.getUser(uid);
+    if (u && !u.is_active) {
+      if (ctx.callbackQuery && ctx.answerCbQuery) ctx.answerCbQuery().catch(() => {});
+      return ctx.reply('⛔ Ваша учётная запись заблокирована. Обратитесь в поддержку /support.');
+    }
+  } catch (e) { /* do not block the bot on lookup errors */ }
+  return next();
+});
+
+// ---- Superadmin web panel ----
+bot.command('panel', async (ctx) => {
+  const user = await queries.getUser(ctx.from.id);
+  if (!user || user.role !== 'super_admin') {
+    return ctx.reply('Команда доступна только суперадминистратору.');
+  }
+  const url = getWebAppUrl();
+  if (!url) {
+    return ctx.reply('Веб-панель пока недоступна: включите «Использовать домен» в настройках Bothost и обновите деплой.');
+  }
+  return ctx.reply('🖥 Веб-панель суперадминистратора:', keyboards.panelKeyboard(url));
+});
 
 // ---- /start command ----
 bot.start(async (ctx) => {
@@ -54,17 +83,27 @@ bot.start(async (ctx) => {
         keyboards.removeKeyboard()
       );
     }
-    // New user without invite — show trial welcome
+    // New user without invite — free plan: 1 flat, 1 tenant
+    await queries.createUser(userId, 'admin');
+    await queries.createFreeSubscription(userId);
     let msg = `🏠 Добро пожаловать в бот для управления арендой и коммунальными платежами!\n\n`;
+    msg += `Вам доступен бесплатный тариф: 1 квартира и 1 арендатор.\n\n`;
     msg += `Этот бот поможет вам:\n`;
     msg += `✅ Автоматизировать сбор показаний счётчиков\n`;
     msg += `✅ Рассчитывать коммунальные платежи\n`;
     msg += `✅ Отслеживать баланс арендаторов\n`;
     msg += `✅ Вести учёт арендной платы\n\n`;
-    msg += `Вы можете начать использовать бота прямо сейчас — пробный период 14 дней\n`;
-    msg += `с полным функционалом: 1 квартира, до 2 арендаторов.\n\n`;
-    msg += `👉 Нажмите «Начать 14-дневный пробный период», чтобы создать первую квартиру.`;
-    return ctx.reply(msg, keyboards.trialStartKeyboard());
+    msg += `Чтобы начать, создайте квартиру командой /addflat.\n`;
+    msg += `Команда /help покажет все возможности.`;
+    if (state?.super_admin_user_id) {
+      try {
+        await ctx.telegram.sendMessage(
+          state.super_admin_user_id,
+          `🔔 Новый арендодатель ${userId} зарегистрирован (бесплатный тариф: 1 квартира, 1 арендатор).`
+        );
+      } catch (e) { /* ignore */ }
+    }
+    return ctx.reply(msg, keyboards.adminMainMenu());
   }
 
   if (user.role === 'super_admin') return superCmd.superAdminStart(ctx, user);
@@ -98,9 +137,12 @@ async function handleInvite(ctx, tokenStr) {
   if (token.role === 'admin') {
     await queries.createUser(userId, 'admin');
     await queries.markTokenUsed(token.id);
-    // If subscription params were provided on the token, create subscription
+    // If subscription params were provided on the token, create subscription;
+    // otherwise fall back to the free plan (1 flat, 1 tenant).
     if (token.sub_end_date && token.sub_max_flats) {
       await queries.createSubscription(userId, token.sub_end_date, token.sub_max_flats);
+    } else {
+      await queries.createFreeSubscription(userId);
     }
     await ctx.reply(
       '✅ Вы зарегистрированы как арендодатель! Используйте /start для начала работы.',
@@ -479,35 +521,6 @@ bot.action('cancel_delete_flat', async (ctx) => {
   await ctx.editMessageText('❌ Удаление квартиры отменено.');
 });
 
-// ---- Trial activation callback ----
-bot.action('start_trial', async (ctx) => {
-  const userId = ctx.from.id;
-  const existing = await queries.getUser(userId);
-  if (existing) {
-    await ctx.answerCbQuery('Вы уже зарегистрированы');
-    return ctx.editMessageText('Вы уже зарегистрированы. Используйте /start для входа.');
-  }
-  const endDate = new Date();
-  endDate.setDate(endDate.getDate() + 14);
-  const endDateStr = endDate.toISOString().split('T')[0];
-  await queries.createUser(userId, 'admin');
-  await queries.createSubscription(userId, endDateStr, 1);
-  await ctx.answerCbQuery('Пробный период активирован');
-  let msg = `✅ Пробный период активирован!\nДействует до: ${endDateStr}\nЛимит: 1 квартира, до 2 арендаторов.\n\n`;
-  msg += `Используйте /addflat для создания первой квартиры.`;
-  await ctx.editMessageText(msg);
-  await ctx.reply('Главное меню', keyboards.adminMainMenu());
-  const state = await queries.getBotState();
-  if (state?.super_admin_user_id) {
-    try {
-      await ctx.telegram.sendMessage(
-        state.super_admin_user_id,
-        `🔔 Новый арендодатель ${userId} активировал пробный период (14 дней, 1 квартира).`
-      );
-    } catch (e) { /* ignore */ }
-  }
-});
-
 // ---- Menu button handlers ----
 const tariffButtons = {
   'Изменить тариф Воды': 'water',
@@ -608,7 +621,7 @@ bot.on('text', async (ctx) => {
     if (text === 'Ввести показания') return tenantCmd.submitReadings(ctx, user, bot);
     if (text === 'Настройка аренды') {
       const flat = await queries.getFlat(user.selected_flat_id);
-      if (!flat) return ctx.reply('Выберите квартиру.');
+      if (!flat || !auth.canManageFlat(user, flat)) return ctx.reply('Выберите квартиру.');
       let msg = `Учёт аренды: ${flat.rent_enabled ? 'включён' : 'выключен'}\n`;
       msg += `Сумма: ${flat.rent_amount || 0} руб.\n\n`;
       msg += `Команды:\n/toggle_rent — включить/выключить\n/set_rent <сумма> — установить сумму`;
@@ -628,7 +641,7 @@ bot.on('text', async (ctx) => {
     if (text === 'Ввести показания') return tenantCmd.submitReadings(ctx, user, bot);
     if (text === 'Настройка аренды') {
       const flat = await queries.getFlat(user.selected_flat_id);
-      if (!flat) return ctx.reply('Выберите квартиру.');
+      if (!flat || !auth.canManageFlat(user, flat)) return ctx.reply('Выберите квартиру.');
       let msg = `Учёт аренды: ${flat.rent_enabled ? 'включён' : 'выключен'}\n`;
       msg += `Сумма: ${flat.rent_amount || 0} руб.\n\n`;
       msg += `Команды:\n/toggle_rent — включить/выключить\n/set_rent <сумма> — установить сумму`;
@@ -682,11 +695,12 @@ async function start() {
   await initSchema();
   await queries.initBotState(config.SETUP_KEY);
   setupScheduler(bot);
+  startWebServer();
   await bot.launch();
   console.log('[Bot] Started successfully');
 }
 
 start();
 
-process.on('SIGINT', () => bot.stop('SIGINT'));
-process.on('SIGTERM', () => bot.stop('SIGTERM'));
+process.on('SIGINT', () => { stopWebServer(); bot.stop('SIGINT'); });
+process.on('SIGTERM', () => { stopWebServer(); bot.stop('SIGTERM'); });

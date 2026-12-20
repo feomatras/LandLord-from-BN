@@ -1,6 +1,24 @@
 // Data access layer: all database queries via better-sqlite3
 const { query, queryOne, queryAll, db } = require('./db');
-const { prevMonthKey, monthKey, generateToken, parseDateInput } = require('./utils');
+const { prevMonthKey, monthKey, generateToken, parseDateInput, dateStrInTz } = require('./utils');
+const config = require('./config');
+
+// Free plan: any registered landlord gets 1 flat and 1 tenant.
+const FREE_PLAN_MAX_FLATS = 1;
+const FREE_PLAN_MAX_TENANTS = 1;
+
+function round2(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+// Scheduled deletion date for a subscription; free/never-ending plans have none.
+function subscriptionDeletionDate(endDate) {
+  if (!endDate || String(endDate).startsWith('9999')) return null;
+  const d = new Date(endDate);
+  if (Number.isNaN(d.getTime())) return null;
+  d.setMonth(d.getMonth() + 3);
+  return dateStrInTz(d, config.TIMEZONE);
+}
 
 // ---- Users ----
 async function getUser(userId) {
@@ -29,6 +47,12 @@ async function toggleUserActive(userId) {
   const newActive = user.is_active ? 0 : 1;
   await query('UPDATE users SET is_active = ? WHERE user_id = ?', [newActive, userId]);
   return { ...user, is_active: newActive };
+}
+
+// Idempotent version used by the web panel.
+async function setUserActive(userId, active) {
+  await query('UPDATE users SET is_active = ? WHERE user_id = ?', [active ? 1 : 0, userId]);
+  return getUser(userId);
 }
 
 async function setSelectedFlat(userId, flatId) {
@@ -118,7 +142,7 @@ async function setFlatBalance(flatId, balance) {
 
 // ---- Tariffs ----
 async function getCurrentTariff(flatId, date = new Date()) {
-  const isoDate = typeof date === 'string' ? date : date.toISOString().split('T')[0];
+  const isoDate = typeof date === 'string' ? date : dateStrInTz(date, config.TIMEZONE);
   return queryOne(
     `SELECT * FROM tariff_history
      WHERE flat_id = ? AND effective_from <= ?
@@ -129,8 +153,7 @@ async function getCurrentTariff(flatId, date = new Date()) {
 
 async function getTariffForMonth(flatId, monthKeyStr) {
   const [m, y] = monthKeyStr.split('.').map(Number);
-  const monthDate = new Date(y, m - 1, 1);
-  const isoDate = monthDate.toISOString().split('T')[0];
+  const isoDate = `${y}-${String(m).padStart(2, '0')}-01`;
   return queryOne(
     `SELECT * FROM tariff_history
      WHERE flat_id = ? AND effective_from <= ?
@@ -178,9 +201,7 @@ async function createTariffRecord(flatId, tariffData, effectiveFrom) {
 }
 
 async function createDefaultTariff(flatId) {
-  const now = new Date();
-  const firstDay = new Date(now.getFullYear(), now.getMonth(), 1);
-  const firstDayStr = firstDay.toISOString().split('T')[0];
+  const firstDayStr = `${dateStrInTz(new Date(), config.TIMEZONE).slice(0, 7)}-01`;
   return createTariffRecord(flatId, {}, firstDayStr);
 }
 
@@ -390,22 +411,31 @@ async function getSubscription(adminUserId) {
 }
 
 async function createSubscription(adminUserId, endDate, maxFlats) {
-  const deletionDate = new Date(endDate);
-  deletionDate.setMonth(deletionDate.getMonth() + 3);
   return queryOne(
     `INSERT INTO subscriptions (admin_user_id, end_date, max_flats, deletion_scheduled_at)
      VALUES (?, ?, ?, ?) RETURNING *`,
-    [adminUserId, endDate, maxFlats, deletionDate.toISOString().split('T')[0]]
+    [adminUserId, endDate, maxFlats, subscriptionDeletionDate(endDate)]
   );
 }
 
+// Free plan subscription: no expiry, 1 flat. Created automatically on sign-up.
+async function createFreeSubscription(adminUserId) {
+  return queryOne(
+    `INSERT INTO subscriptions (admin_user_id, end_date, max_flats, deletion_scheduled_at)
+     VALUES (?, '9999-12-31', ?, NULL) RETURNING *`,
+    [adminUserId, FREE_PLAN_MAX_FLATS]
+  );
+}
+
+function isFreePlan(sub) {
+  return !!sub && sub.max_flats != null && Number(sub.max_flats) <= FREE_PLAN_MAX_FLATS;
+}
+
 async function updateSubscription(adminUserId, endDate, maxFlats) {
-  const deletionDate = new Date(endDate);
-  deletionDate.setMonth(deletionDate.getMonth() + 3);
   return queryOne(
     `UPDATE subscriptions SET end_date = ?, max_flats = ?, deletion_scheduled_at = ?
      WHERE admin_user_id = ? RETURNING *`,
-    [endDate, maxFlats, deletionDate.toISOString().split('T')[0], adminUserId]
+    [endDate, maxFlats, subscriptionDeletionDate(endDate), adminUserId]
   );
 }
 
@@ -419,17 +449,10 @@ async function listAllSubscriptions() {
 
 function isSubscriptionActive(sub) {
   if (!sub) return false;
-  return new Date(sub.end_date) >= new Date();
-}
-
-// Detect trial subscription: max_flats = 1 and end_date is ~14 days from created_at
-function isTrialSubscription(sub) {
-  if (!sub || !sub.created_at || !sub.end_date) return false;
-  if (sub.max_flats !== 1) return false;
-  const created = new Date(sub.created_at);
-  const end = new Date(sub.end_date);
-  const diffDays = Math.round((end - created) / (1000 * 60 * 60 * 24));
-  return diffDays >= 13 && diffDays <= 15;
+  // Free plan never expires; paid plans are valid through the end date (in bot timezone).
+  if (isFreePlan(sub)) return true;
+  if (!sub.end_date) return false;
+  return String(sub.end_date) >= dateStrInTz(new Date(), config.TIMEZONE);
 }
 
 // Count total active tenants across all flats owned by an admin
@@ -475,6 +498,15 @@ async function markTokenUsed(tokenId) {
   await query('UPDATE invite_tokens SET used = 1 WHERE id = ?', [tokenId]);
 }
 
+// Invalidate previous unused invite links so only the newest one works.
+async function invalidateInviteTokens(role, flatId = null) {
+  if (flatId == null) {
+    await query('UPDATE invite_tokens SET used = 1 WHERE used = 0 AND role = ?', [role]);
+  } else {
+    await query('UPDATE invite_tokens SET used = 1 WHERE used = 0 AND role = ? AND flat_id = ?', [role, flatId]);
+  }
+}
+
 // ---- Tenants ----
 async function getTenantsForFlat(flatId) {
   return queryAll(
@@ -508,9 +540,9 @@ async function getFlatsWithTenantsNoReadings(mk) {
 async function getGlobalStats() {
   const adminRow = await queryOne(`SELECT COUNT(*) AS count FROM users WHERE role = 'admin'`);
   const flatRow = await queryOne(`SELECT COUNT(*) AS count FROM flats`);
-  const today = new Date().toISOString().split('T')[0];
+  const today = dateStrInTz(new Date(), config.TIMEZONE);
   const subRow = await queryOne(
-    `SELECT COUNT(*) AS count FROM subscriptions WHERE end_date >= ?`,
+    `SELECT COUNT(*) AS count FROM subscriptions WHERE max_flats <= 1 OR end_date >= ?`,
     [today]
   );
   const debtRow = await queryOne(
@@ -521,6 +553,187 @@ async function getGlobalStats() {
     flatCount: flatRow ? flatRow.count : 0,
     activeSubs: subRow ? subRow.count : 0,
     totalDebt: debtRow ? Math.round(debtRow.total * 100) / 100 : 0,
+  };
+}
+
+// ---- Web panel data (superadmin) ----
+
+async function listLandlordsWithStats() {
+  const rows = await queryAll(
+    `SELECT u.user_id, u.created_at, u.is_active,
+            s.end_date, s.max_flats,
+            (SELECT COUNT(*) FROM flats f WHERE f.admin_user_id = u.user_id) AS flat_count,
+            (SELECT COUNT(*) FROM users t
+               JOIN flats ft ON t.flat_id = ft.id
+              WHERE ft.admin_user_id = u.user_id AND t.role = 'tenant') AS tenant_count,
+            (SELECT COALESCE(SUM(fb.balance), 0) FROM flats fb WHERE fb.admin_user_id = u.user_id) AS total_balance
+       FROM users u
+       LEFT JOIN subscriptions s ON s.admin_user_id = u.user_id
+      WHERE u.role = 'admin'
+      ORDER BY u.created_at DESC, u.user_id DESC`
+  );
+  return rows.map((row) => ({
+    ...row,
+    total_balance: round2(row.total_balance),
+    subscription_active: isSubscriptionActive(row),
+    free_plan: isFreePlan(row),
+  }));
+}
+
+async function listTenantsDetailed() {
+  return queryAll(
+    `SELECT t.user_id, t.created_at, t.is_active, t.flat_id,
+            f.name AS flat_name, f.admin_user_id,
+            a.is_active AS landlord_active
+       FROM users t
+       LEFT JOIN flats f ON t.flat_id = f.id
+       LEFT JOIN users a ON f.admin_user_id = a.user_id
+      WHERE t.role = 'tenant'
+      ORDER BY t.created_at DESC, t.user_id DESC`
+  );
+}
+
+async function listFlatsDetailed() {
+  return queryAll(
+    `SELECT f.*, u.is_active AS owner_active,
+            (SELECT COUNT(*) FROM users t WHERE t.flat_id = f.id AND t.role = 'tenant') AS tenant_count,
+            (SELECT COUNT(*) FROM users t2 WHERE t2.flat_id = f.id AND t2.role = 'tenant' AND t2.is_active = 1) AS active_tenant_count
+       FROM flats f
+       LEFT JOIN users u ON f.admin_user_id = u.user_id
+      ORDER BY f.id DESC`
+  );
+}
+
+async function getFlatDetail(flatId) {
+  const flat = await getFlat(flatId);
+  if (!flat) return null;
+  const owner = flat.admin_user_id ? await getUser(flat.admin_user_id) : null;
+  const tariffs = await queryAll(
+    `SELECT * FROM tariff_history WHERE flat_id = ? ORDER BY effective_from DESC, id DESC`,
+    [flatId]
+  );
+  const readings = await queryAll(
+    `SELECT * FROM meter_readings WHERE flat_id = ? ORDER BY month DESC, submitted_at DESC LIMIT 120`,
+    [flatId]
+  );
+  const transactions = await queryAll(
+    `SELECT * FROM transactions WHERE flat_id = ? ORDER BY created_at DESC, id DESC LIMIT 200`,
+    [flatId]
+  );
+  const tenants = await queryAll(
+    `SELECT user_id, is_active, created_at FROM users WHERE flat_id = ? AND role = 'tenant' ORDER BY created_at DESC`,
+    [flatId]
+  );
+  return { flat, owner, tariffs, readings, transactions, tenants };
+}
+
+async function listTransactionsDetailed(limit = 100, type = null, flatId = null) {
+  const where = [];
+  const params = [];
+  if (type) { where.push('t.type = ?'); params.push(type); }
+  if (flatId) { where.push('t.flat_id = ?'); params.push(flatId); }
+  params.push(Math.min(Math.max(Number(limit) || 100, 1), 500));
+  return queryAll(
+    `SELECT t.id, t.flat_id, t.month, t.amount, t.type, t.description, t.created_at,
+            f.name AS flat_name, f.admin_user_id
+       FROM transactions t
+       JOIN flats f ON t.flat_id = f.id
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY t.created_at DESC, t.id DESC
+      LIMIT ?`,
+    params
+  );
+}
+
+async function listTransactionsForAdmin(adminUserId, limit = 100) {
+  return queryAll(
+    `SELECT t.id, t.flat_id, t.month, t.amount, t.type, t.description, t.created_at,
+            f.name AS flat_name
+       FROM transactions t
+       JOIN flats f ON t.flat_id = f.id
+      WHERE f.admin_user_id = ?
+      ORDER BY t.created_at DESC, t.id DESC
+      LIMIT ?`,
+    [adminUserId, Math.min(Math.max(Number(limit) || 100, 1), 500)]
+  );
+}
+
+async function listTenantsForAdmin(adminUserId) {
+  return queryAll(
+    `SELECT t.user_id, t.created_at, t.is_active, t.flat_id, f.name AS flat_name
+       FROM users t
+       JOIN flats f ON t.flat_id = f.id
+      WHERE f.admin_user_id = ? AND t.role = 'tenant'
+      ORDER BY t.created_at DESC, t.user_id DESC`,
+    [adminUserId]
+  );
+}
+
+async function listActiveAdminInvites() {
+  return queryAll(
+    `SELECT * FROM invite_tokens
+      WHERE role = 'admin' AND used = 0 AND (expires_at IS NULL OR expires_at > ?)
+      ORDER BY created_at DESC`,
+    [new Date().toISOString()]
+  );
+}
+
+async function revokeInviteToken(id) {
+  await query('UPDATE invite_tokens SET used = 1 WHERE id = ?', [id]);
+}
+
+async function getOverviewStats() {
+  const today = dateStrInTz(new Date(), config.TIMEZONE);
+  const mk = monthKey();
+
+  const userRows = await queryAll(
+    `SELECT role, is_active, COUNT(*) AS count FROM users GROUP BY role, is_active`
+  );
+  const flatRow = await queryOne(
+    `SELECT COUNT(*) AS count,
+            COALESCE(SUM(CASE WHEN balance > 0 THEN balance ELSE 0 END), 0) AS debt,
+            COALESCE(SUM(CASE WHEN balance < 0 THEN -balance ELSE 0 END), 0) AS overpay
+       FROM flats`
+  );
+  const activeSubsRow = await queryOne(
+    `SELECT COUNT(*) AS count FROM subscriptions WHERE max_flats <= 1 OR end_date >= ?`,
+    [today]
+  );
+  const invitesRow = await queryOne(
+    `SELECT COUNT(*) AS count FROM invite_tokens
+      WHERE role = 'admin' AND used = 0 AND (expires_at IS NULL OR expires_at > ?)`,
+    [new Date().toISOString()]
+  );
+  const readingsRow = await queryOne(
+    `SELECT COUNT(*) AS count FROM meter_readings WHERE month = ?`, [mk]
+  );
+  const txnRow = await queryOne(
+    `SELECT COUNT(*) AS count,
+            COALESCE(SUM(CASE WHEN type = 'payment' THEN -amount ELSE 0 END), 0) AS paid
+       FROM transactions WHERE month = ?`, [mk]
+  );
+
+  const counts = { admin: { total: 0, active: 0 }, tenant: { total: 0, active: 0 } };
+  for (const row of userRows) {
+    if (!counts[row.role]) counts[row.role] = { total: 0, active: 0 };
+    counts[row.role].total += row.count;
+    if (row.is_active) counts[row.role].active += row.count;
+  }
+
+  return {
+    landlords: counts.admin.total,
+    activeLandlords: counts.admin.active,
+    tenants: counts.tenant.total,
+    activeTenants: counts.tenant.active,
+    flats: flatRow ? flatRow.count : 0,
+    activeSubs: activeSubsRow ? activeSubsRow.count : 0,
+    totalDebt: flatRow ? round2(flatRow.debt) : 0,
+    totalOverpay: flatRow ? round2(flatRow.overpay) : 0,
+    activeInvites: invitesRow ? invitesRow.count : 0,
+    monthReadings: readingsRow ? readingsRow.count : 0,
+    monthTransactions: txnRow ? txnRow.count : 0,
+    monthPaid: txnRow ? round2(txnRow.paid) : 0,
+    month: mk,
   };
 }
 
@@ -540,6 +753,7 @@ module.exports = {
   deactivateUser,
   deleteUser,
   toggleUserActive,
+  setUserActive,
   setSelectedFlat,
   listUsersForAdmin,
   listAllUsers,
@@ -578,19 +792,33 @@ module.exports = {
   getBalance,
   getSubscription,
   createSubscription,
+  createFreeSubscription,
   updateSubscription,
   listAllSubscriptions,
   isSubscriptionActive,
-  isTrialSubscription,
+  isFreePlan,
+  FREE_PLAN_MAX_FLATS,
+  FREE_PLAN_MAX_TENANTS,
   countTenantsForAdmin,
   getActiveTenantsForAdmin,
   createInviteToken,
   getInviteToken,
   markTokenUsed,
+  invalidateInviteTokens,
   getTenantsForFlat,
   getAllActiveTenants,
   getAllFlats,
   getFlatsWithTenantsNoReadings,
   getGlobalStats,
+  listLandlordsWithStats,
+  listTenantsDetailed,
+  listFlatsDetailed,
+  getFlatDetail,
+  listTransactionsDetailed,
+  listTransactionsForAdmin,
+  listTenantsForAdmin,
+  listActiveAdminInvites,
+  revokeInviteToken,
+  getOverviewStats,
   deleteUserAndData,
 };

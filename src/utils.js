@@ -71,6 +71,8 @@ function parseDateInput(str) {
 // Format ISO date → DD.MM.YYYY for display
 function formatDate(date) {
   if (!date) return 'бессрочно';
+  // Sentinel end date used for the free plan.
+  if (String(date).startsWith('9999-12-31')) return 'бессрочно';
   const d = new Date(date);
   if (isNaN(d.getTime())) return String(date);
   const day = String(d.getDate()).padStart(2, '0');
@@ -134,7 +136,19 @@ function toFirstDayOfMonth(dateStr) {
   const iso = parseDateInput(dateStr) || dateStr;
   const d = new Date(iso);
   const first = new Date(d.getFullYear(), d.getMonth(), 1);
-  return first.toISOString().split('T')[0];
+  // Use local components instead of toISOString() to avoid a UTC day shift.
+  return `${first.getFullYear()}-${String(first.getMonth() + 1).padStart(2, '0')}-01`;
+}
+
+// Returns YYYY-MM-DD for the given date in the specified IANA timezone.
+// Used so subscription expiry / tariff selection do not depend on server UTC.
+function dateStrInTz(date = new Date(), tz = 'Europe/Moscow') {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
 }
 
 // Get the last day of a month as ISO date string
@@ -162,5 +176,6 @@ module.exports = {
   escapeMarkdown,
   formatDate,
   toFirstDayOfMonth,
+  dateStrInTz,
   lastDayOfMonth,
 };

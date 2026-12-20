@@ -48,9 +48,9 @@ const BUTTON_ALIASES = {
   '❌ Отмена': 'отмена',
 };
 
-function trialStartKeyboard() {
+function panelKeyboard(url) {
   return Markup.inlineKeyboard([
-    [Markup.button.callback('🚀 Начать 14-дневный пробный период', 'start_trial')],
+    [Markup.button.webApp('🖥 Открыть панель', url)],
   ]);
 }
 
@@ -102,7 +102,7 @@ module.exports = {
   BUTTON_ALIASES,
   adminMainMenu,
   tenantMainMenu,
-  trialStartKeyboard,
+  panelKeyboard,
   confirmKeyboard,
   payKeyboard,
   deleteConfirmKeyboard,

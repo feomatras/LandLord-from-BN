@@ -17,6 +17,7 @@ const keyboards = require('../keyboards');
 const session = require('../session');
 const config = require('../config');
 const adminCmd = require('./admin');
+const { getWebAppUrl } = require('../webapp/url');
 
 async function superAdminStart(ctx, user) {
   const flats = await queries.listFlatsForAdmin(user.user_id);
@@ -57,9 +58,15 @@ async function superAdminStart(ctx, user) {
   msg += `/manage_subscription <user_id> <ДД.ММ.ГГГГ> <max_flats> — управление подпиской\n\n`;
   msg += `/globalstats — общая статистика\n`;
   msg += `/backup — резервная копия БД\n`;
+  msg += `/panel — веб-панель управления\n`;
   msg += `/cancel — отменить текущее действие\n`;
   msg += `/help — подробная инструкция`;
   await ctx.reply(msg, keyboards.adminMainMenu());
+  const url = getWebAppUrl();
+  if (url) {
+    await ctx.reply('🖥 Веб-панель суперадминистратора:', keyboards.panelKeyboard(url));
+  }
+  return undefined;
 }
 
 async function superAdminHelp(ctx) {
