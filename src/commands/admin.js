@@ -56,6 +56,8 @@ async function adminStart(ctx, user) {
     msg += `/deleteflat <номер> — удалить квартиру\n`;
     msg += `/history — история транзакций\n`;
     msg += `/stats — тарифы и показания\n`;
+    msg += `/tariffs — изменить тарифы\n`;
+    msg += `/balance — текущий баланс активной квартиры\n`;
     msg += `/summary — сводка по квартирам\n`;
     msg += `/invite_tenant — пригласить арендатора\n`;
     msg += `/listusers — список пользователей\n`;
@@ -66,11 +68,11 @@ async function adminStart(ctx, user) {
     msg += `/pay — внести платёж (отрицательная сумма увеличивает долг)\n`;
     msg += `/submit или кнопка «Ввести показания» — ввести показания (если арендатор не в боте)\n`;
     msg += `/set_initial_readings <эл> <вода> <газ> — начальные показания\n`;
-    msg += `/panel — открыть веб-приложение (удобно с телефона)\n`;
+    msg += `/panel или кнопка «📱 Открыть приложение» — открыть приложение (удобно с телефона)\n`;
     msg += `/cancel — отменить текущее действие\n`;
     msg += `/help — подробная инструкция`;
   }
-  await ctx.reply(msg, keyboards.adminMainMenu());
+  await ctx.reply(msg, keyboards.adminMainMenu(user.role));
 }
 
 // /help for admin
@@ -83,7 +85,7 @@ async function adminHelp(ctx) {
 • /flats — список всех квартир с балансами
 • /deleteflat <номер> — удалить квартиру (с подтверждением, при любом балансе)
 
-⚙️ Тарифы (кнопка «⚙️ Тарифы»):
+⚙️ Тарифы (команда /tariffs или приложение):
 • Изменение тарифа требует дату начала действия (ДД.ММ.ГГГГ)
 • Дата не может быть раньше первого числа текущего месяца
 • Если тариф = 0, показания по этому счётчику не запрашиваются
@@ -111,8 +113,9 @@ async function adminHelp(ctx) {
 • /toggle_rent — включить/выключить учёт аренды
 • /set_rent <сумма> — установить сумму аренды
 
-📱 Веб-приложение:
-• /panel или кнопка «📱 Приложение» — квартиры, платежи, тарифы, показания, арендаторы и приглашения в одном окне
+📱 Приложение:
+• /panel или кнопка «📱 Открыть приложение» — квартиры, платежи, тарифы, показания, арендаторы и приглашения в одном окне
+• В меню остались только основные кнопки: «💰 Платёж», «📥 Показания», «💳 Баланс», «🔗 Пригласить арендатора». История — /history, квартиры — /flats, тарифы — /tariffs, поддержка — /support
 
 📌 Подписка:
 • /subscribe — информация о подписке
@@ -326,7 +329,7 @@ async function handleAddFlatInput(ctx, user, bot) {
       await createFlatFinal(ctx, user, sess, true);
     } else {
       session.clearSession(user.user_id);
-      await ctx.reply('❌ Создание квартиры отменено.', keyboards.adminMainMenu());
+      await ctx.reply('❌ Создание квартиры отменено.', keyboards.adminMainMenu(user.role));
     }
     return;
   }
@@ -397,7 +400,7 @@ async function createFlatFinal(ctx, user, sess, withTariffs, tariffSource = null
   session.clearSession(user.user_id);
   let reply = `✅ Квартира «${sess.flatName}» создана (№${flat.id}). Она выбрана как активная.`;
   if (copiedFromName) reply += `\nТарифы перенесены из квартиры «${copiedFromName}».`;
-  await ctx.reply(reply, keyboards.adminMainMenu());
+  await ctx.reply(reply, keyboards.adminMainMenu(user.role));
 }
 
 // /select_flat
@@ -531,6 +534,31 @@ async function stats(ctx, user) {
     msg += `  Газ: ${readings.gas || '—'}\n\n`;
   }
   msg += `Текущий баланс: ${formatMoney(balance)}`;
+  await ctx.reply(msg);
+}
+
+// Button «💳 Баланс» / command /balance for landlord and super_admin
+async function balance(ctx, user) {
+  const flatId = user.selected_flat_id;
+  if (!flatId) return ctx.reply('Сначала выберите квартиру: /select_flat <номер>.');
+  const flat = await queries.getFlat(flatId);
+  if (!flat || !canManageFlat(user, flat)) return ctx.reply('Активная квартира не найдена. Выберите квартиру: /select_flat <номер>.');
+  const balance = await queries.getBalance(flatId);
+  const txns = await queries.getTransactions(flatId, 20);
+
+  let msg = `🏠 ${flat.name}\n`;
+  msg += `Текущий баланс: ${formatMoney(balance)}\n`;
+  msg += balance > 0 ? ' (задолженность)\n' : balance < 0 ? ' (переплата)\n' : ' (нет долга)\n';
+
+  if (txns.length) {
+    msg += `\nПоследние операции:\n`;
+    for (const t of txns.slice(0, 10)) {
+      const d = parseDbDate(t.created_at);
+      const date = d && !isNaN(d) ? d.toLocaleDateString('ru-RU', { timeZone: config.TIMEZONE || 'Europe/Moscow' }) : '';
+      const sign = Number(t.amount) > 0 ? '+' : '−';
+      msg += `${date} · ${txLabel(t)} · ${sign}${formatMoneyShort(Math.abs(t.amount))} · за ${t.month}\n`;
+    }
+  }
   await ctx.reply(msg);
 }
 
@@ -707,11 +735,11 @@ async function handlePaymentInput(ctx, user) {
   const flat = await queries.getFlat(sess.flatId);
   if (!flat || flat.admin_user_id !== user.user_id) {
     session.clearSession(user.user_id);
-    return ctx.reply('Квартира не найдена или не принадлежит вам.', keyboards.adminMainMenu());
+    return ctx.reply('Квартира не найдена или не принадлежит вам.', keyboards.adminMainMenu(user.role));
   }
   if (await isFlatLocked(user, flat.id)) {
     session.clearSession(user.user_id);
-    return ctx.reply(LOCKED_FLAT_MESSAGE, keyboards.adminMainMenu());
+    return ctx.reply(LOCKED_FLAT_MESSAGE, keyboards.adminMainMenu(user.role));
   }
   const rounded = round2(amount);
   const balance = await queries.getBalance(sess.flatId);
@@ -754,7 +782,7 @@ async function confirmPayment(ctx, user) {
   await ctx.answerCbQuery('Сохранено');
   const what = amount > 0 ? `Платёж ${formatMoney(amount)} внесён` : `Долг увеличен на ${formatMoney(-amount)}`;
   await ctx.editMessageText(`✅ ${what}.\n🏠 ${flat.name}\n${balanceStatus(balance)}`);
-  await ctx.reply('Главное меню', keyboards.adminMainMenu());
+  await ctx.reply('Главное меню', keyboards.adminMainMenu(user.role));
 
   const tenants = await queries.getTenantsForFlat(sess.flatId);
   const tenantMsg = amount > 0
@@ -769,7 +797,7 @@ async function cancelPayment(ctx, user) {
   session.clearSession(user.user_id);
   await ctx.answerCbQuery('Отменено');
   await ctx.editMessageText('❌ Платёж отменён.').catch(() => {});
-  await ctx.reply('Главное меню', keyboards.adminMainMenu());
+  await ctx.reply('Главное меню', keyboards.adminMainMenu(user.role));
 }
 
 // 🗑 pressed → ask confirmation
@@ -887,7 +915,7 @@ async function handleTariffInput(ctx, user) {
       const unified = parseNumber(parts[0]);
       if (unified === null || unified < 0) {
         session.clearSession(user.user_id);
-        return ctx.reply('Некорректное значение. Попробуйте снова через меню.', keyboards.adminMainMenu());
+        return ctx.reply('Некорректное значение. Попробуйте снова через меню.', keyboards.adminMainMenu(user.role));
       }
       tariffData = {
         electricity_threshold1: 999999,
@@ -900,7 +928,7 @@ async function handleTariffInput(ctx, user) {
       const [th1, t1, th2, t2, t3] = parts.map(p => parseNumber(p));
       if ([th1, t1, th2, t2, t3].some(n => n === null || n < 0)) {
         session.clearSession(user.user_id);
-        return ctx.reply('Некорректные значения. Попробуйте снова.', keyboards.adminMainMenu());
+        return ctx.reply('Некорректные значения. Попробуйте снова.', keyboards.adminMainMenu(user.role));
       }
       if (th1 >= th2) {
         return ctx.reply('❌ Порог1 должен быть меньше Порога2. Введите заново:');
@@ -914,14 +942,14 @@ async function handleTariffInput(ctx, user) {
       };
     } else {
       session.clearSession(user.user_id);
-      return ctx.reply('Введите 5 чисел или 1 число. Попробуйте снова через меню.', keyboards.adminMainMenu());
+      return ctx.reply('Введите 5 чисел или 1 число. Попробуйте снова через меню.', keyboards.adminMainMenu(user.role));
     }
     session.updateSession(user.user_id, { tariffData });
   } else {
     const value = parseNumber(text);
     if (value === null || value < 0) {
       session.clearSession(user.user_id);
-      return ctx.reply('Некорректное значение. Попробуйте снова через меню.', keyboards.adminMainMenu());
+      return ctx.reply('Некорректное значение. Попробуйте снова через меню.', keyboards.adminMainMenu(user.role));
     }
     session.updateSession(user.user_id, { tariffData: { [sess.tariffType]: value } });
   }
@@ -949,11 +977,11 @@ async function handleTariffDate(ctx, user, bot) {
   const flat = await queries.getFlat(sess.flatId);
   if (!flat) {
     session.clearSession(user.user_id);
-    return ctx.reply('Квартира не найдена.', keyboards.adminMainMenu());
+    return ctx.reply('Квартира не найдена.', keyboards.adminMainMenu(user.role));
   }
   if (await isFlatLocked(user, flat.id)) {
     session.clearSession(user.user_id);
-    return ctx.reply(LOCKED_FLAT_MESSAGE, keyboards.adminMainMenu());
+    return ctx.reply(LOCKED_FLAT_MESSAGE, keyboards.adminMainMenu(user.role));
   }
 
   const currentTariff = await queries.getCurrentTariff(sess.flatId);
@@ -973,7 +1001,7 @@ async function handleTariffDate(ctx, user, bot) {
 
   await queries.createTariffRecord(sess.flatId, merged, effectiveDate);
   session.clearSession(user.user_id);
-  await ctx.reply(`✅ Тариф обновлён с ${formatDate(effectiveDate)}.`, keyboards.adminMainMenu());
+  await ctx.reply(`✅ Тариф обновлён с ${formatDate(effectiveDate)}.`, keyboards.adminMainMenu(user.role));
 
   // Notify tenants and landlord about tariff change (Principle 6)
   await notifyTariffChange(ctx, sess.flatId, sess.tariffType, currentTariff, merged, effectiveDate, bot);
@@ -1014,11 +1042,11 @@ async function handleTariffCopyInput(ctx, user, bot) {
   const flat = await queries.getFlat(sess.flatId);
   if (!flat) {
     session.clearSession(user.user_id);
-    return ctx.reply('Квартира не найдена.', keyboards.adminMainMenu());
+    return ctx.reply('Квартира не найдена.', keyboards.adminMainMenu(user.role));
   }
   if (await isFlatLocked(user, sess.flatId)) {
     session.clearSession(user.user_id);
-    return ctx.reply(LOCKED_FLAT_MESSAGE, keyboards.adminMainMenu());
+    return ctx.reply(LOCKED_FLAT_MESSAGE, keyboards.adminMainMenu(user.role));
   }
 
   if (sess.step === 'source') {
@@ -1050,14 +1078,14 @@ async function handleTariffCopyInput(ctx, user, bot) {
     const sourceTariff = await queries.getCurrentTariff(sess.sourceId);
     if (!sourceTariff) {
       session.clearSession(user.user_id);
-      return ctx.reply('У квартиры-источника не настроены тарифы.', keyboards.adminMainMenu());
+      return ctx.reply('У квартиры-источника не настроены тарифы.', keyboards.adminMainMenu(user.role));
     }
     const currentTariff = await queries.getCurrentTariff(sess.flatId);
     if (currentTariff && queries.tariffsEqual(currentTariff, sourceTariff)) {
       session.clearSession(user.user_id);
       return ctx.reply(
         `Тарифы уже совпадают с квартирой «${sess.sourceName}». Изменения не требуются.`,
-        keyboards.adminMainMenu()
+        keyboards.adminMainMenu(user.role)
       );
     }
     const copiedData = queries.tariffDataFromRecord(sourceTariff);
@@ -1066,7 +1094,7 @@ async function handleTariffCopyInput(ctx, user, bot) {
     await ctx.reply(
       `✅ Тарифы перенесены из квартиры «${sess.sourceName}» с ${formatDate(effectiveDate)}.\n` +
       'Квартиры остаются независимыми, аренда не изменялась.',
-      keyboards.adminMainMenu()
+      keyboards.adminMainMenu(user.role)
     );
     await notifyTariffChange(ctx, sess.flatId, 'all', currentTariff, copiedData, effectiveDate, bot);
     return;
@@ -1167,6 +1195,7 @@ module.exports = {
   deleteFlatCmd,
   history,
   stats,
+  balance,
   summary,
   inviteTenant,
   removeUser,

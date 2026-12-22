@@ -2,23 +2,24 @@
 const { Markup } = require('telegraf');
 const { getWebAppUrl } = require('./webapp/url');
 
-// Reply-keyboard button that opens the Mini App directly (only when a public URL exists).
+// Full-width reply-keyboard button that opens the Mini App directly (only when a public URL exists).
 function webAppButtonRow() {
   const url = getWebAppUrl();
-  return url ? [Markup.button.webApp('📱 Приложение', url)] : null;
+  return url ? [Markup.button.webApp('📱 Открыть приложение', url)] : null;
 }
 
+// Main menu contains only the core scenarios; everything else is available via
+// text commands (/history, /flats, /tariffs, /support, ...) or inside the Mini App.
 // New button labels are mapped to the legacy labels in BUTTON_ALIASES,
 // so users with an old cached keyboard keep working too.
-function adminMainMenu() {
-  const rows = [
-    ['💰 Платёж', '📥 Показания'],
-    ['📜 История', '🏠 Квартиры'],
-    ['⚙️ Тарифы', '🏷 Аренда'],
-    ['🆘 Поддержка', '☰ Главное меню'],
-  ];
+function adminMainMenu(role = 'admin') {
+  const isSuperAdmin = role === 'super_admin';
+  const rows = [];
   const webRow = webAppButtonRow();
-  if (webRow) rows.unshift(webRow);
+  if (webRow) rows.push(webRow);
+  rows.push(['💰 Платёж', '📥 Показания']);
+  rows.push(['💳 Баланс', isSuperAdmin ? '🔗 Пригласить арендодателя' : '🔗 Пригласить арендатора']);
+  rows.push(['☰ Главное меню']);
   return Markup.keyboard(rows).resize();
 }
 
@@ -33,13 +34,11 @@ function tariffsMenu() {
 }
 
 function tenantMainMenu() {
-  const rows = [
-    ['📥 Передать показания', '💳 Баланс'],
-    ['📊 Статистика', '🆘 Поддержка'],
-    ['☰ Главное меню'],
-  ];
+  const rows = [];
   const webRow = webAppButtonRow();
-  if (webRow) rows.unshift(webRow);
+  if (webRow) rows.push(webRow);
+  rows.push(['📥 Передать показания', '💳 Баланс']);
+  rows.push(['☰ Главное меню']);
   return Markup.keyboard(rows).resize();
 }
 
@@ -53,6 +52,8 @@ const BUTTON_ALIASES = {
   '📜 История': 'История платежей',
   '🏠 Квартиры': 'Мои квартиры',
   '🏷 Аренда': 'Настройка аренды',
+  '🔗 Пригласить арендатора': 'Пригласить арендатора',
+  '🔗 Пригласить арендодателя': 'Пригласить арендодателя',
   '🆘 Поддержка': 'Поддержка',
   '☰ Главное меню': 'Главное меню',
   '⬅️ Назад': 'Главное меню',

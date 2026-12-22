@@ -81,7 +81,7 @@ async function handleSupportInput(ctx, user, bot) {
 
 function getMainMenu(user) {
   if (user.role === 'tenant') return keyboards.tenantMainMenu();
-  return keyboards.adminMainMenu();
+  return keyboards.adminMainMenu(user.role);
 }
 
 module.exports = { startSupport, handleSupportInput };

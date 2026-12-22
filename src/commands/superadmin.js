@@ -40,6 +40,8 @@ async function superAdminStart(ctx, user) {
   msg += `/deleteflat <номер> — удалить квартиру\n`;
   msg += `/history — история транзакций\n`;
   msg += `/stats — тарифы и показания\n`;
+  msg += `/tariffs — изменить тарифы\n`;
+  msg += `/balance — текущий баланс активной квартиры\n`;
   msg += `/summary — сводка по квартирам\n`;
   msg += `/invite_tenant — пригласить арендатора\n`;
   msg += `/listusers — список пользователей\n`;
@@ -58,10 +60,11 @@ async function superAdminStart(ctx, user) {
   msg += `/manage_subscription <user_id> <ДД.ММ.ГГГГ> <max_flats> — управление подпиской\n\n`;
   msg += `/globalstats — общая статистика\n`;
   msg += `/backup — резервная копия БД\n`;
-  msg += `/panel — веб-панель управления\n`;
+  msg += `/panel или кнопка «📱 Открыть приложение» — веб-панель управления\n`;
+  msg += `В меню остались только основные кнопки: «💰 Платёж», «📥 Показания», «💳 Баланс», «🔗 Пригласить арендодателя». Остальное — командами (/invite_tenant, /flats, /history, /tariffs, /support, ...) или в приложении.\n`;
   msg += `/cancel — отменить текущее действие\n`;
   msg += `/help — подробная инструкция`;
-  await ctx.reply(msg, keyboards.adminMainMenu());
+  await ctx.reply(msg, keyboards.adminMainMenu('super_admin'));
   const url = getWebAppUrl();
   if (url) {
     await ctx.reply('🖥 Веб-панель суперадминистратора:', keyboards.panelKeyboard(url));
@@ -78,7 +81,7 @@ async function superAdminHelp(ctx) {
 • /flats — список квартир с балансами
 • /deleteflat <номер> — удалить квартиру (с подтверждением)
 
-⚙️ Тарифы (через кнопки меню):
+⚙️ Тарифы (команда /tariffs или приложение):
 • Изменение тарифа требует дату начала действия (ДД.ММ.ГГГГ)
 • Если тариф = 0, показания не запрашиваются
 • Электричество: 5 чисел (порог1 тариф1 порог2 тариф2 тариф3) или одно число
@@ -114,6 +117,7 @@ async function superAdminHelp(ctx) {
 📊 /globalstats — общая статистика
 💾 /backup — резервная копия
 📨 /support — входящие обращения пользователей
+📱 /panel или кнопка «📱 Открыть приложение» — веб-панель и личные квартиры
 ❌ /cancel — отменить любое незавершённое действие`;
   await ctx.reply(msg);
 }
@@ -145,7 +149,7 @@ async function selectFlat(ctx, user) {
   }
   await queries.setSelectedFlat(user.user_id, flatId);
   const balance = await queries.getBalance(flatId);
-  await ctx.reply(`Активная квартира: ${flat.id}. ${flat.name}\nТекущий баланс: ${formatMoney(balance)}`, keyboards.adminMainMenu());
+  await ctx.reply(`Активная квартира: ${flat.id}. ${flat.name}\nТекущий баланс: ${formatMoney(balance)}`, keyboards.adminMainMenu('super_admin'));
 }
 
 async function listFlats(ctx, user) {
@@ -320,7 +324,7 @@ async function handleInviteAdminInput(ctx, user, bot) {
     } else {
       msg += `После регистрации используйте /manage_subscription для настройки подписки.`;
     }
-    await ctx.reply(msg, keyboards.adminMainMenu());
+    await ctx.reply(msg, keyboards.adminMainMenu('super_admin'));
   }
 }
 
@@ -427,7 +431,7 @@ async function handleAddAdminInput(ctx, user, bot) {
     const existing = await queries.getUser(targetId);
     if (existing) {
       session.clearSession(user.user_id);
-      return ctx.reply('Пользователь уже зарегистрирован. Используйте /manage_subscription.', keyboards.adminMainMenu());
+      return ctx.reply('Пользователь уже зарегистрирован. Используйте /manage_subscription.', keyboards.adminMainMenu('super_admin'));
     }
     session.updateSession(user.user_id, { step: 'end_date', targetId });
     return ctx.reply('Введите дату окончания подписки (ДД.ММ.ГГГГ):');
@@ -452,7 +456,7 @@ async function handleAddAdminInput(ctx, user, bot) {
     session.clearSession(user.user_id);
     await ctx.reply(
       `✅ Арендодатель добавлен.\nID: ${sess.targetId}\nПодписка до: ${formatDate(sess.endDate)}\nЛимит квартир: ${maxFlats}`,
-      keyboards.adminMainMenu()
+      keyboards.adminMainMenu('super_admin')
     );
     try {
       await bot.telegram.sendMessage(

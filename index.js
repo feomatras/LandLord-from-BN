@@ -80,7 +80,7 @@ bot.start(async (ctx) => {
         await queries.setSuperAdmin(userId);
         return ctx.reply(
           '✅ Вы назначены суперадминистратором! Используйте /help для списка команд.',
-          keyboards.adminMainMenu()
+          keyboards.adminMainMenu('super_admin')
         );
       }
       session.setSession(userId, { flow: 'setup_key' });
@@ -109,7 +109,7 @@ bot.start(async (ctx) => {
         );
       } catch (e) { /* ignore */ }
     }
-    return ctx.reply(msg, keyboards.adminMainMenu());
+    return ctx.reply(msg, keyboards.adminMainMenu('admin'));
   }
 
   if (user.role === 'super_admin') return superCmd.superAdminStart(ctx, user);
@@ -154,7 +154,7 @@ async function handleInvite(ctx, tokenStr) {
     }
     await ctx.reply(
       '✅ Вы зарегистрированы как арендодатель! Используйте /start для начала работы.',
-      keyboards.adminMainMenu()
+      keyboards.adminMainMenu('admin')
     );
     const state = await queries.getBotState();
     if (state?.super_admin_user_id) {
@@ -204,7 +204,7 @@ bot.command('cancel', async (ctx) => {
 
 function getMainMenu(user) {
   if (user.role === 'tenant') return keyboards.tenantMainMenu();
-  return keyboards.adminMainMenu();
+  return keyboards.adminMainMenu(user.role);
 }
 
 // ---- Middleware: check registration and subscription ----
@@ -341,6 +341,14 @@ bot.command('summary', async (ctx) => {
   await adminCmd.summary(ctx, user);
 });
 
+bot.command('tariffs', async (ctx) => {
+  const user = await getCtxUser(ctx);
+  if (!user || (user.role !== 'admin' && user.role !== 'super_admin')) return ctx.reply('По всем вопросам обращаться @Cheatgtp');
+  if (user.role === 'admin' && (await isExpiredForAdmin(user))) return ctx.reply('Ваша подписка истекла. Для восстановления доступа используйте /support.');
+  if (!user.selected_flat_id) return ctx.reply('Сначала выберите квартиру: /select_flat <номер>.');
+  return ctx.reply('Выберите тариф для изменения:', keyboards.tariffsMenu());
+});
+
 bot.command('support', async (ctx) => {
   const user = await getCtxUser(ctx);
   if (!user) return ctx.reply('По всем вопросам обращаться @Cheatgtp');
@@ -350,9 +358,13 @@ bot.command('support', async (ctx) => {
 // ---- Tenant commands ----
 bot.command('balance', async (ctx) => {
   const user = await getCtxUser(ctx);
-  if (!user || user.role !== 'tenant') return ctx.reply('По всем вопросам обращаться @Cheatgtp');
-  if (!auth.isTenantAccessValid(user)) return ctx.reply('Ваш доступ истёк. По всем вопросам обращаться @Cheatgtp');
-  await tenantCmd.tenantBalance(ctx, user);
+  if (!user) return ctx.reply('По всем вопросам обращаться @Cheatgtp');
+  if (user.role === 'tenant') {
+    if (!auth.isTenantAccessValid(user)) return ctx.reply('Ваш доступ истёк. По всем вопросам обращаться @Cheatgtp');
+    return tenantCmd.tenantBalance(ctx, user);
+  }
+  if (user.role === 'admin' || user.role === 'super_admin') return adminCmd.balance(ctx, user);
+  return ctx.reply('По всем вопросам обращаться @Cheatgtp');
 });
 
 bot.command('submit', async (ctx) => {
@@ -467,7 +479,7 @@ bot.action(/select_flat_(\d+)/, async (ctx) => {
   await queries.setSelectedFlat(user.user_id, flatId);
   const balance = await queries.getBalance(flatId);
   await ctx.answerCbQuery(`Квартира ${flat.name} выбрана`);
-  await ctx.reply(`Активная квартира: ${flat.id}. ${flat.name}\nТекущий баланс: ${formatMoney(balance)}`, keyboards.adminMainMenu());
+  await ctx.reply(`Активная квартира: ${flat.id}. ${flat.name}\nТекущий баланс: ${formatMoney(balance)}`, keyboards.adminMainMenu(user.role));
 });
 
 // ---- Payments: confirmation, history pages, deletion ----
@@ -523,7 +535,7 @@ bot.action(/confirm_delete_flat_(\d+)/, async (ctx) => {
   await queries.deleteFlat(flatId);
   await ctx.answerCbQuery('Квартира удалена');
   await ctx.editMessageText(`✅ Квартира «${flat.name}» удалена вместе со всеми данными.`);
-  await ctx.reply('Возвращаемся в главное меню.', keyboards.adminMainMenu());
+  await ctx.reply('Возвращаемся в главное меню.', keyboards.adminMainMenu(user.role));
 });
 
 bot.action('cancel_delete_flat', async (ctx) => {
@@ -559,7 +571,7 @@ bot.on('text', async (ctx) => {
         session.clearSession(userId);
         return ctx.reply(
           '✅ Вы назначены суперадминистратором! Используйте /help для списка команд.',
-          keyboards.adminMainMenu()
+          keyboards.adminMainMenu('super_admin')
         );
       }
       return ctx.reply('❌ Неверный ключ. Введите ключ настройки:');
@@ -632,6 +644,9 @@ bot.on('text', async (ctx) => {
 
   if (user.role === 'super_admin') {
     if (text === 'Ввести показания') return tenantCmd.submitReadings(ctx, user, bot);
+    if (text === 'Баланс') return adminCmd.balance(ctx, user);
+    if (text === 'Пригласить арендодателя') return superCmd.inviteAdmin(ctx, user);
+    if (text === 'Пригласить арендатора') return superCmd.inviteTenant(ctx, user);
     if (text === 'Настройка аренды') {
       const flat = await queries.getFlat(user.selected_flat_id);
       if (!flat || !auth.canManageFlat(user, flat)) return ctx.reply('Выберите квартиру.');
@@ -653,6 +668,8 @@ bot.on('text', async (ctx) => {
 
   if (user.role === 'admin' && !(await isExpiredForAdmin(user))) {
     if (text === 'Ввести показания') return tenantCmd.submitReadings(ctx, user, bot);
+    if (text === 'Баланс') return adminCmd.balance(ctx, user);
+    if (text === 'Пригласить арендатора') return adminCmd.inviteTenant(ctx, user);
     if (text === 'Настройка аренды') {
       const flat = await queries.getFlat(user.selected_flat_id);
       if (!flat || !auth.canManageFlat(user, flat)) return ctx.reply('Выберите квартиру.');

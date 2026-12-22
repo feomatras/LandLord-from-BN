@@ -27,7 +27,8 @@ async function tenantStart(ctx, user) {
   msg += `/submit — передать показания счётчиков\n`;
   msg += `/balance — показать баланс и историю\n`;
   msg += `/stats — показать статистику по квартире\n`;
-  msg += `/panel — открыть приложение (удобно с телефона)\n`;
+  msg += `/panel или кнопка «📱 Открыть приложение» — открыть приложение (удобно с телефона)\n`;
+  msg += `В меню: «📥 Передать показания», «💳 Баланс». Статистика — /stats, поддержка — /support`;
   msg += `/cancel — отменить текущее действие\n`;
   msg += `/help — инструкция`;
   await ctx.reply(msg, keyboards.tenantMainMenu());
@@ -48,9 +49,8 @@ async function tenantHelp(ctx) {
 • Положительный баланс = задолженность
 • Отрицательный баланс = переплата (предоплата)
 
-📊 /stats — показать статистику по квартире (тарифы, показания, баланс)
-
-📱 /panel или кнопка «📱 Приложение» — открыть веб-приложение: баланс, показания, история и тарифы в одном окне
+📱 /panel или кнопка «📱 Открыть приложение» — открыть веб-приложение: баланс, показания, история и тарифы в одном окне
+📊 /stats — статистика по квартире (кнопки «Статистика» в меню больше нет)
 
 📨 /support — связь с поддержкой (можно прикрепить фото/документ)
 
@@ -367,7 +367,7 @@ async function finalizeReadings(ctx, user, bot) {
   submitterMsg += `Детализация начисления:\n${description}\n\n`;
   submitterMsg += `Итого начислено: ${formatMoney(total)}\n`;
   submitterMsg += `Текущий баланс: ${formatMoney(balance)}`;
-  const replyKeyboard = sess.isLandlord ? keyboards.adminMainMenu() : keyboards.tenantMainMenu();
+  const replyKeyboard = sess.isLandlord ? keyboards.adminMainMenu(user.role) : keyboards.tenantMainMenu();
   await ctx.reply(submitterMsg, replyKeyboard);
 
   // Notify landlord (only if submitter is a tenant)
