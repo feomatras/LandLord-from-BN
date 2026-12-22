@@ -330,8 +330,10 @@ async function listAdmins(ctx, user) {
   let msg = `Арендодатели:\n\n`;
   for (const s of subs) {
     const flatCount = await queries.countFlatsForAdmin(s.admin_user_id);
-    const active = queries.isSubscriptionActive(s);
-    msg += `ID: ${s.admin_user_id} | ${active ? '✅' : '❌'} | до ${formatDate(s.end_date)} | квартир: ${flatCount}/${s.max_flats}\n`;
+    const extended = queries.isExtendedPlan(s);
+    const extendedActive = queries.isExtendedActive(s);
+    const status = !extended ? 'базовый' : (extendedActive ? '✅ расширенный' : '❌ расширенный истёк');
+    msg += `ID: ${s.admin_user_id} | ${status} | до ${formatDate(s.end_date)} | квартир: ${flatCount}/${s.max_flats}\n`;
   }
   await ctx.reply(msg);
 }
@@ -352,16 +354,23 @@ async function manageSubscription(ctx, user) {
   if (targetUser.role !== 'admin') return ctx.reply('Пользователь не является арендодателем.');
 
   const existing = await queries.getSubscription(targetUserId);
+  // 1 flat = basic plan, never expires; more than 1 = extended access until endDate.
+  const normalizedEndDate = maxFlats <= queries.FREE_PLAN_MAX_FLATS ? '9999-12-31' : endDate;
   if (existing) {
-    await queries.updateSubscription(targetUserId, endDate, maxFlats);
+    await queries.updateSubscription(targetUserId, normalizedEndDate, maxFlats);
   } else {
-    await queries.createSubscription(targetUserId, endDate, maxFlats);
+    await queries.createSubscription(targetUserId, normalizedEndDate, maxFlats);
   }
-  await ctx.reply(`✅ Подписка обновлена для ${targetUserId}:\nДо: ${formatDate(endDate)}\nЛимит квартир: ${maxFlats}`);
+  const planLine = maxFlats <= queries.FREE_PLAN_MAX_FLATS
+    ? `Тариф: Базовый (бессрочно)`
+    : `Тариф: Расширенный\nДо: ${formatDate(normalizedEndDate)}`;
+  await ctx.reply(`✅ Доступ обновлён для ${targetUserId}:\n${planLine}\nЛимит квартир: ${maxFlats}`);
   try {
     await ctx.telegram.sendMessage(
       targetUserId,
-      `🔔 Ваша подписка обновлена:\nДо: ${formatDate(endDate)}\nЛимит квартир: ${maxFlats}\n\nВсе функции снова доступны.`
+      maxFlats <= queries.FREE_PLAN_MAX_FLATS
+        ? `🔔 Ваш доступ обновлён:\nТариф: Базовый (бессрочно)\nЛимит квартир: ${maxFlats}`
+        : `🔔 Ваш доступ обновлён:\nТариф: Расширенный\nДо: ${formatDate(normalizedEndDate)}\nЛимит квартир: ${maxFlats}\n\nДополнительные квартиры снова доступны для редактирования.`
     );
   } catch (e) { /* ignore */ }
 }

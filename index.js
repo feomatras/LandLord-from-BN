@@ -89,11 +89,11 @@ bot.start(async (ctx) => {
         keyboards.removeKeyboard()
       );
     }
-    // New user without invite — free plan: 1 flat, 1 tenant
+    // New user without invite — basic plan: 1 flat, 1 tenant, never expires
     await queries.createUser(userId, 'admin');
     await queries.createFreeSubscription(userId);
     let msg = `🏠 Добро пожаловать в бот для управления арендой и коммунальными платежами!\n\n`;
-    msg += `Вам доступен бесплатный тариф: 1 квартира и 1 арендатор.\n\n`;
+    msg += `Вам доступен базовый тариф: 1 квартира и 1 арендатор — бесплатно и бессрочно.\n\n`;
     msg += `Этот бот поможет вам:\n`;
     msg += `✅ Автоматизировать сбор показаний счётчиков\n`;
     msg += `✅ Рассчитывать коммунальные платежи\n`;
@@ -105,7 +105,7 @@ bot.start(async (ctx) => {
       try {
         await ctx.telegram.sendMessage(
           state.super_admin_user_id,
-          `🔔 Новый арендодатель ${userId} зарегистрирован (бесплатный тариф: 1 квартира, 1 арендатор).`
+          `🔔 Новый арендодатель ${userId} зарегистрирован (базовый тариф: 1 квартира, 1 арендатор, бессрочно).`
         );
       } catch (e) { /* ignore */ }
     }
@@ -146,7 +146,9 @@ async function handleInvite(ctx, tokenStr) {
     // If subscription params were provided on the token, create subscription;
     // otherwise fall back to the free plan (1 flat, 1 tenant).
     if (token.sub_end_date && token.sub_max_flats) {
-      await queries.createSubscription(userId, token.sub_end_date, token.sub_max_flats);
+      // 1 flat = basic plan, never expires; more than 1 = extended access until the token date.
+      const endDate = Number(token.sub_max_flats) <= queries.FREE_PLAN_MAX_FLATS ? '9999-12-31' : token.sub_end_date;
+      await queries.createSubscription(userId, endDate, token.sub_max_flats);
     } else {
       await queries.createFreeSubscription(userId);
     }
@@ -210,9 +212,11 @@ async function getCtxUser(ctx) {
   return await queries.getUser(ctx.from.id);
 }
 
+// Base features (first flat, one tenant, payments, readings) never expire.
+// Extra flats become read-only in the handlers themselves, so the old global
+// "expired" block is disabled: it always reports the landlord as active.
 async function isExpiredForAdmin(user) {
-  if (user.role !== 'admin') return false;
-  return !(await auth.checkSubscriptionActive(user.user_id));
+  return false;
 }
 
 // ---- Admin commands ----
@@ -583,6 +587,9 @@ bot.on('text', async (ctx) => {
     if (sess.flow === 'support') {
       return supportCmd.handleSupportInput(ctx, user, bot);
     }
+    if (sess.flow === 'tariff_copy' && (user.role === 'admin' || user.role === 'super_admin')) {
+      return adminCmd.handleTariffCopyInput(ctx, user, bot);
+    }
     if (sess.flow === 'tariff_change' && (user.role === 'admin' || user.role === 'super_admin')) {
       if (user.role === 'super_admin') {
         if (sess.step === 'tariff_date') return superCmd.handleTariffDate(ctx, user, bot);
@@ -637,6 +644,7 @@ bot.on('text', async (ctx) => {
     if (text === 'Мои квартиры') return superCmd.listFlats(ctx, user);
     if (text === 'История платежей') return superCmd.history(ctx, user);
     if (text === 'Поддержка') return supportCmd.startSupport(ctx, user);
+    if (text === '🔄 Перенести тарифы') return adminCmd.handleTariffCopy(ctx, user);
     if (tariffButtons[text]) {
       return superCmd.handleTariffChange(ctx, user, tariffButtons[text]);
     }
@@ -657,6 +665,7 @@ bot.on('text', async (ctx) => {
     if (text === 'Мои квартиры') return adminCmd.listFlats(ctx, user);
     if (text === 'История платежей') return adminCmd.history(ctx, user);
     if (text === 'Поддержка') return supportCmd.startSupport(ctx, user);
+    if (text === '🔄 Перенести тарифы') return adminCmd.handleTariffCopy(ctx, user);
     if (tariffButtons[text]) {
       return adminCmd.handleTariffChange(ctx, user, tariffButtons[text]);
     }

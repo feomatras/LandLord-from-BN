@@ -121,9 +121,14 @@ async function notifyLandlordsAboutMissingReadings(bot) {
 
   for (const [adminId, flatList] of Object.entries(byAdmin)) {
     const adminIdNum = parseInt(adminId);
-    const sub = await queries.getSubscription(adminIdNum);
-    if (sub && !queries.isSubscriptionActive(sub)) continue;
-    const names = flatList.map(f => `№${f.id} ${f.name}`).join(', ');
+    // Remind only about writable flats: extra flats locked after the extended
+    // access expired stay read-only, but base features keep working.
+    const writable = [];
+    for (const flat of flatList) {
+      if (!(await queries.isFlatLockedForAdmin(adminIdNum, flat.id))) writable.push(flat);
+    }
+    if (!writable.length) continue;
+    const names = writable.map(f => `№${f.id} ${f.name}`).join(', ');
     try {
       await bot.telegram.sendMessage(
         adminIdNum,
@@ -138,8 +143,8 @@ async function remindAboutPayment(bot) {
   if (!flats) return;
 
   for (const flat of flats) {
-    const sub = await queries.getSubscription(flat.admin_user_id);
-    if (sub && !queries.isSubscriptionActive(sub)) continue;
+    // Locked extra flats are read-only — no payment reminders for them.
+    if (await queries.isFlatLockedForAdmin(flat.admin_user_id, flat.id)) continue;
 
     const balance = await queries.getBalance(flat.id);
     let msg;
@@ -154,17 +159,10 @@ async function remindAboutPayment(bot) {
   }
 }
 
-async function cleanupExpiredSubscriptions(bot) {
-  const subs = await queries.listAllSubscriptions();
-  const today = dateStrInTz(new Date(), config.TIMEZONE);
-  for (const sub of subs) {
-    if (sub.deletion_scheduled_at && sub.deletion_scheduled_at < today) {
-      if (!queries.isSubscriptionActive(sub)) {
-        await queries.deleteUserAndData(sub.admin_user_id);
-        console.log(`[Cleanup] Deleted data for expired admin ${sub.admin_user_id}`);
-      }
-    }
-  }
+// Data is never auto-deleted when paid extras expire: the base flat, its tenant
+// and all history stay intact. Kept as a no-op for scheduler compatibility.
+async function cleanupExpiredSubscriptions(bot) { // eslint-disable-line no-unused-vars
+  return;
 }
 
 module.exports = { setupScheduler };

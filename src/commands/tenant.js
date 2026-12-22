@@ -95,19 +95,14 @@ async function submitReadings(ctx, user, bot) {
   if (!flat) return ctx.reply('Квартира не найдена.');
   if (isLandlord && !canManageFlat(user, flat)) return ctx.reply('Квартира не найдена.');
 
-  // Block submission if landlord's subscription has expired
-  if (flat.admin_user_id) {
-    const sub = await queries.getSubscription(flat.admin_user_id);
-    if (sub && !queries.isSubscriptionActive(sub)) {
-      return ctx.reply('Передача показаний недоступна — подписка арендодателя истекла. Обратитесь к арендодателю.');
-    }
-  }
-
+  // Base features never expire. An extra flat that became read-only after the
+  // landlord's extended access expired does not accept readings.
   if (isLandlord) {
-    const tenants = await queries.getTenantsForFlat(flatId);
-    if (tenants.length > 0) {
-      return ctx.reply('В этой квартире есть активные арендаторы. Они должны самостоятельно передавать показания.');
+    if (user.role !== 'super_admin' && await queries.isFlatLockedForAdmin(user.user_id, flat.id)) {
+      return ctx.reply('Эта квартира доступна только для просмотра: срок расширенного доступа истёк. Продлите доступ через /support в боте.');
     }
+  } else if (flat.admin_user_id && await queries.isFlatLockedForAdmin(flat.admin_user_id, flat.id)) {
+    return ctx.reply('Передача показаний недоступна — у арендодателя истёк расширенный доступ. Обратитесь к арендодателю.');
   }
 
   const tariff = await queries.getCurrentTariff(flatId);
@@ -286,8 +281,8 @@ async function finalizeReadings(ctx, user, bot) {
   const prevReadings = sess.prevReadings;
   const mk = sess.mk;
 
-  // Save readings (interval-aware)
-  await queries.upsertReadings(sess.flatId, mk, readings, prevReadings, sess.isInterval);
+  // Save readings (interval-aware). The last submission wins and remembers its author.
+  await queries.upsertReadings(sess.flatId, mk, readings, prevReadings, sess.isInterval, user.user_id);
 
   // Delete old accrual if exists (recalculation)
   await queries.deleteAccrual(sess.flatId, mk);
@@ -388,6 +383,21 @@ async function finalizeReadings(ctx, user, bot) {
     } catch (e) {
       // landlord may not have started bot yet
     }
+  }
+
+  // Landlord submitted readings: notify active tenants that the month was (re)calculated.
+  if (bot && sess.isLandlord) {
+    try {
+      const tenants = await queries.getTenantsForFlat(sess.flatId);
+      const tenantMsg = `📋 Арендодатель передал показания за ${mk}\n`
+        + `Квартира: ${flat.name} (№${flat.id})\n\n`
+        + `Детализация:\n${description}\n\n`
+        + `Итого начислено: ${formatMoney(total)}\n`
+        + `Текущий баланс: ${formatMoney(balance)}`;
+      for (const tenant of tenants) {
+        try { await bot.telegram.sendMessage(tenant.user_id, tenantMsg); } catch (e) { /* blocked bot */ }
+      }
+    } catch (e) { /* notifications must never break the flow */ }
   }
 
   session.clearSession(user.user_id);

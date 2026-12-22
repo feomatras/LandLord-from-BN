@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS meter_readings (
   previous_water NUMERIC,
   previous_gas NUMERIC,
   submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  submitted_by INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -120,6 +121,12 @@ function runMigration() {
   if (!columnExists('meter_readings', 'submitted_at')) {
     db.exec('ALTER TABLE meter_readings ADD COLUMN submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP;');
     console.log('[DB] Migrated: added meter_readings.submitted_at');
+  }
+
+  // Additive: remembers who submitted the latest reading (tenant or landlord).
+  if (!columnExists('meter_readings', 'submitted_by')) {
+    db.exec('ALTER TABLE meter_readings ADD COLUMN submitted_by INTEGER;');
+    console.log('[DB] Migrated: added meter_readings.submitted_by');
   }
 
   if (!columnExists('invite_tokens', 'sub_end_date')) {

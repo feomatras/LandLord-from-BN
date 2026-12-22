@@ -1,5 +1,6 @@
 // Meter reading context and accrual calculation shared by the web app
-// (tenant submission and landlord submission when a flat has no active tenants).
+// (tenant submission and landlord submission). Landlord may submit even when
+// active tenants exist; the last submission wins.
 // Mirrors the logic of the Telegram bot so both entry points produce the same result.
 const queries = require('../queries');
 const { monthKey, parseNumber, round2 } = require('../utils');
@@ -80,16 +81,25 @@ async function getSubmissionState(flatId, mk = monthKey()) {
   const latest = await queries.getReadings(flatId, mk);
   const monthReadings = await queries.getAllReadingsForMonth(flatId, mk);
 
-  let landlordSubActive = true;
+  let landlordFlatLocked = false;
   if (flat.admin_user_id) {
-    const sub = await queries.getSubscription(flat.admin_user_id);
-    if (sub) landlordSubActive = queries.isSubscriptionActive(sub);
+    landlordFlatLocked = await queries.isFlatLockedForAdmin(flat.admin_user_id, flat.id);
   }
 
   let blockReason = null;
   if (!tariff) blockReason = 'Тарифы не настроены. Обратитесь к арендодателю.';
   else if (meters.length === 0) blockReason = 'Все тарифы равны 0. Показания не требуются.';
-  else if (!landlordSubActive) blockReason = 'Передача показаний недоступна — подписка арендодателя истекла. Обратитесь к арендодателю.';
+  else if (landlordFlatLocked) blockReason = 'Передача показаний недоступна — у арендодателя истёк расширенный доступ. Обратитесь к арендодателю.';
+
+  // Attach the author role of the latest submission (tenant or landlord) for the UI.
+  let latestReading = latest || null;
+  if (latestReading && !latestReading.submitted_by_role && latestReading.submitted_by) {
+    const submitter = await queries.getUser(latestReading.submitted_by);
+    latestReading = {
+      ...latestReading,
+      submitted_by_role: submitter ? submitter.role : null,
+    };
+  }
 
   return {
     month: mk,
@@ -98,9 +108,9 @@ async function getSubmissionState(flatId, mk = monthKey()) {
     required_meters: meters,
     previous_readings: prevReadings,
     is_interval_month: isInterval,
-    existing_reading: latest || null,
+    existing_reading: latestReading,
     month_readings: monthReadings,
-    landlord_subscription_active: landlordSubActive,
+    landlord_subscription_active: !landlordFlatLocked,
     can_submit: !blockReason,
     block_reason: blockReason,
   };
@@ -138,7 +148,7 @@ async function submitReadings({ flatId, values, submittedBy, mk = monthKey() }) 
   const isInterval = await queries.isIntervalMonth(flatId, mk);
 
   // Save readings (interval-aware), then recalculate the accrual for the month.
-  await queries.upsertReadings(flatId, mk, readings, prevReadings, isInterval);
+  await queries.upsertReadings(flatId, mk, readings, prevReadings, isInterval, submittedBy);
   await queries.deleteAccrual(flatId, mk);
 
   let breakdown;

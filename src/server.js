@@ -71,12 +71,19 @@ function clampLimit(value, fallback = 100, max = 500) {
 
 function subscriptionView(sub) {
   if (!sub) return null;
-  const free = queries.isFreePlan(sub);
+  const extended = queries.isExtendedPlan(sub);
+  const active = queries.isSubscriptionActive(sub);
+  const extendedActive = queries.isExtendedActive(sub);
   return {
     end_date: sub.end_date,
     max_flats: sub.max_flats,
-    active: queries.isSubscriptionActive(sub),
-    free_plan: free,
+    active,
+    // Base access is always active; `extended_active` tells whether paid extras are available.
+    free_plan: !extended,
+    plan: extended ? 'extended' : 'basic',
+    extended,
+    extended_active: extendedActive,
+    effective_max_flats: queries.getEffectiveFlatLimit(sub),
   };
 }
 
@@ -495,9 +502,9 @@ function createApp(bot) {
         }
       }
       if (maxFlats && maxFlats > 1 && !endDate) {
-        return res.status(400).json({ error: 'Для платного тарифа укажите дату окончания.' });
+        return res.status(400).json({ error: 'Для расширенного доступа укажите дату окончания.' });
       }
-      // The free plan (1 flat) never expires and is ignored by the sign-up handler when no paid params exist.
+      // The base plan (1 flat) never expires and is ignored by the sign-up handler when no paid params exist.
       if (!maxFlats || maxFlats <= 1) endDate = null;
 
       const token = await queries.createInviteToken('admin', null, endDate, maxFlats);
@@ -536,11 +543,14 @@ function createApp(bot) {
     return flat;
   }
 
-  async function ensureActiveSubscription(req, res) {
+  const LOCKED_FLAT_MESSAGE = 'Эта квартира доступна только для просмотра: срок расширенного доступа истёк. Продлите доступ через /support в боте.';
+
+  // Base features are always available; only extra flats are locked after extended access expires.
+  async function ensureFlatWritable(req, res, flat) {
     if (req.dbUser.role === 'super_admin') return true;
-    const sub = await queries.getSubscription(req.dbUser.user_id);
-    if (!sub || !queries.isSubscriptionActive(sub)) {
-      res.status(403).json({ error: 'Подписка истекла. Для восстановления доступа используйте /support в боте.' });
+    const locked = await queries.isFlatLockedForAdmin(req.dbUser.user_id, flat.id);
+    if (locked) {
+      res.status(403).json({ error: LOCKED_FLAT_MESSAGE });
       return false;
     }
     return true;
@@ -549,7 +559,10 @@ function createApp(bot) {
   async function landlordSubscriptionPayload(user) {
     if (user.role === 'super_admin') {
       return {
-        subscription: { end_date: '9999-12-31', max_flats: 1000, active: true, free_plan: false },
+        subscription: {
+          end_date: '9999-12-31', max_flats: 1000, active: true, free_plan: false,
+          plan: 'extended', extended: true, extended_active: true, effective_max_flats: 1000,
+        },
         flat_count: await queries.countFlatsForAdmin(user.user_id),
         tenant_count: await queries.countTenantsForAdmin(user.user_id),
       };
@@ -570,7 +583,7 @@ function createApp(bot) {
       const [subPayload, stats, flats, recent] = await Promise.all([
         landlordSubscriptionPayload(req.dbUser),
         queries.getLandlordOverviewStats(uid, mk),
-        queries.listLandlordFlats(uid, mk),
+        queries.listLandlordFlats(uid, mk, req.dbUser.role === 'super_admin'),
         queries.listTransactionsForAdminFiltered(uid, 8),
       ]);
       res.json({
@@ -589,17 +602,24 @@ function createApp(bot) {
     } catch (e) { next(e); }
   });
 
+  // Flats with a configured tariff that can be used as a copy source (earliest flat first).
+  landlordApi.get('/tariff-sources', async (req, res, next) => {
+    try {
+      const items = await queries.listTariffSources(req.dbUser.user_id);
+      res.json({ items });
+    } catch (e) { next(e); }
+  });
+
   // ---- Flats ----
   landlordApi.get('/flats', async (req, res, next) => {
     try {
-      const items = await queries.listLandlordFlats(req.dbUser.user_id, monthKey());
+      const items = await queries.listLandlordFlats(req.dbUser.user_id, monthKey(), req.dbUser.role === 'super_admin');
       res.json({ items });
     } catch (e) { next(e); }
   });
 
   landlordApi.post('/flats', async (req, res, next) => {
     try {
-      if (!(await ensureActiveSubscription(req, res))) return;
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const name = String(body.name || '').trim();
       if (!name) return res.status(400).json({ error: 'Введите название квартиры.' });
@@ -607,13 +627,15 @@ function createApp(bot) {
 
       if (req.dbUser.role !== 'super_admin') {
         const sub = await queries.getSubscription(req.dbUser.user_id);
-        if (!sub || !queries.isSubscriptionActive(sub)) {
-          return res.status(403).json({ error: 'Подписка истекла. Для восстановления доступа используйте /support в боте.' });
-        }
+        const extendedActive = queries.isExtendedActive(sub);
+        const limit = queries.getEffectiveFlatLimit(sub);
         const count = await queries.countFlatsForAdmin(req.dbUser.user_id);
-        if (count >= sub.max_flats) {
-          if (queries.isFreePlan(sub)) {
-            return res.status(400).json({ error: `Бесплатный тариф позволяет вести только ${queries.FREE_PLAN_MAX_FLATS} квартиру. Оформите подписку через /support для снятия ограничений.` });
+        if (count >= limit) {
+          if (!extendedActive) {
+            if (queries.isExtendedPlan(sub)) {
+              return res.status(400).json({ error: `Срок расширенного доступа истёк. Продлите его через /support, чтобы снова добавлять квартиры (базовый тариф — ${queries.FREE_PLAN_MAX_FLATS} квартира).` });
+            }
+            return res.status(400).json({ error: `Базовый тариф позволяет вести ${queries.FREE_PLAN_MAX_FLATS} квартиру. Чтобы вести несколько квартир, подключите расширенный доступ через /support.` });
           }
           return res.status(400).json({ error: `Превышен лимит квартир (${sub.max_flats}). Обратитесь к суперадминистратору через /support.` });
         }
@@ -654,12 +676,33 @@ function createApp(bot) {
         }
       }
 
+      // Optional one-time tariff snapshot from another own flat (rent is not copied).
+      let tariffSource = null;
+      if (body.copy_tariff_from_flat_id !== undefined && body.copy_tariff_from_flat_id !== null && body.copy_tariff_from_flat_id !== '') {
+        const sourceId = Number(body.copy_tariff_from_flat_id);
+        if (!Number.isInteger(sourceId) || sourceId <= 0) {
+          return res.status(400).json({ error: 'Некорректная квартира-источник тарифов.' });
+        }
+        const sourceFlat = await queries.getFlat(sourceId);
+        if (!sourceFlat || !canManageFlat(req.dbUser, sourceFlat)) {
+          return res.status(400).json({ error: 'Квартира-источник тарифов не найдена.' });
+        }
+        const sourceTariff = await queries.getCurrentTariff(sourceId);
+        if (!sourceTariff) {
+          return res.status(400).json({ error: 'У квартиры-источника не настроены тарифы.' });
+        }
+        tariffSource = { flat: sourceFlat, tariff: sourceTariff };
+      }
+
       // Start from zero: the initial balance is applied exactly once via the initial transaction.
       const flat = await queries.createFlat(name, req.dbUser.user_id, 0);
       if (initialBalance !== 0) {
         await queries.createInitialBalanceTransaction(flat.id, initialBalance, req.dbUser.user_id);
       }
-      if (tariffData) {
+      if (tariffSource) {
+        const firstDayStr = `${dateStrInTz(new Date(), config.TIMEZONE).slice(0, 7)}-01`;
+        await queries.createTariffRecord(flat.id, queries.tariffDataFromRecord(tariffSource.tariff), firstDayStr);
+      } else if (tariffData) {
         const firstDayStr = `${dateStrInTz(new Date(), config.TIMEZONE).slice(0, 7)}-01`;
         await queries.createTariffRecord(flat.id, tariffData, firstDayStr);
         if (rentEnabled) await queries.setRent(flat.id, true, rentAmount);
@@ -680,7 +723,7 @@ function createApp(bot) {
       const flat = await getOwnedFlat(req, res);
       if (!flat) return;
       const mk = monthKey();
-      const [sub, currentTariff, tariffs, readings, transactions, tenants, invite, state] = await Promise.all([
+      const [sub, currentTariff, tariffs, readings, transactions, tenants, invite, state, monthAccrual] = await Promise.all([
         req.dbUser.role === 'admin' ? queries.getSubscription(req.dbUser.user_id) : Promise.resolve(null),
         queries.getCurrentTariff(flat.id),
         queries.getFlatTariffHistory(flat.id, 24),
@@ -689,19 +732,18 @@ function createApp(bot) {
         queries.listTenantsForFlat(flat.id),
         queries.getActiveTenantInvite(flat.id),
         readingsLib.getSubmissionState(flat.id, mk),
+        queries.getAccrualForMonth(flat.id, mk),
       ]);
 
       const activeTenants = tenants.filter((t) => t.is_active).length;
-      let submitBlockReason = state.block_reason;
-      let canSubmitReadings = state.can_submit;
-      if (activeTenants > 0) {
-        canSubmitReadings = false;
-        submitBlockReason = 'В квартире есть активные арендаторы — показания передают они.';
-      }
+      // Extra flats become read-only after the extended access expires; the base flat is never locked.
+      const isLocked = req.dbUser.role !== 'super_admin'
+        && await queries.isFlatLockedForAdmin(req.dbUser.user_id, flat.id);
 
       return res.json({
         flat: { ...flat, balance: round2(flat.balance) },
         subscription: subscriptionView(sub),
+        is_locked: isLocked,
         month: mk,
         current_tariff: currentTariff,
         tariffs,
@@ -710,11 +752,10 @@ function createApp(bot) {
         tenants,
         active_tenant_count: activeTenants,
         invite: inviteView(invite),
-        readings_context: {
-          ...buildReadingsContext(state),
-          can_submit: canSubmitReadings,
-          block_reason: submitBlockReason,
-        },
+        // Landlord may always submit readings when a tariff is configured,
+        // even if active tenants exist: the last submission wins.
+        readings_context: buildReadingsContext(state),
+        month_accrual: monthAccrual || null,
       });
     } catch (e) { next(e); }
   });
@@ -723,7 +764,7 @@ function createApp(bot) {
     try {
       const flat = await getOwnedFlat(req, res);
       if (!flat) return;
-      if (!(await ensureActiveSubscription(req, res))) return;
+      if (!(await ensureFlatWritable(req, res, flat))) return;
       const body = req.body && typeof req.body === 'object' ? req.body : {};
 
       if (body.name !== undefined) {
@@ -753,7 +794,7 @@ function createApp(bot) {
     try {
       const flat = await getOwnedFlat(req, res);
       if (!flat) return;
-      if (!(await ensureActiveSubscription(req, res))) return;
+      if (!(await ensureFlatWritable(req, res, flat))) return;
       const confirm = String(req.body && req.body.confirm !== undefined ? req.body.confirm : '').trim();
       if (confirm !== String(flat.id) && confirm !== flat.name) {
         return res.status(400).json({ error: 'Подтверждение не совпадает. Введите название квартиры для удаления.' });
@@ -768,7 +809,7 @@ function createApp(bot) {
     try {
       const flat = await getOwnedFlat(req, res);
       if (!flat) return;
-      if (!(await ensureActiveSubscription(req, res))) return;
+      if (!(await ensureFlatWritable(req, res, flat))) return;
       const amount = parseFiniteNumber(req.body && req.body.amount);
       if (amount === null) return res.status(400).json({ error: 'Введите сумму платежа числом.' });
       const rounded = round2(amount);
@@ -793,7 +834,7 @@ function createApp(bot) {
       if (!txn || txn.type !== 'payment') return res.status(404).json({ error: 'Платёж не найден.' });
       const flat = await queries.getFlat(txn.flat_id);
       if (!flat || !canManageFlat(req.dbUser, flat)) return res.status(404).json({ error: 'Платёж не найден.' });
-      if (!(await ensureActiveSubscription(req, res))) return;
+      if (!(await ensureFlatWritable(req, res, flat))) return;
       const deleted = await queries.deletePayment(id);
       if (!deleted) return res.status(404).json({ error: 'Платёж уже удалён.' });
       const balance = await queries.getBalance(flat.id);
@@ -835,7 +876,7 @@ function createApp(bot) {
     try {
       const flat = await getOwnedFlat(req, res);
       if (!flat) return;
-      if (!(await ensureActiveSubscription(req, res))) return;
+      if (!(await ensureFlatWritable(req, res, flat))) return;
       const body = req.body && typeof req.body === 'object' ? req.body : {};
 
       let effectiveDate;
@@ -864,12 +905,67 @@ function createApp(bot) {
     } catch (e) { next(e); }
   });
 
+  // One-time copy of the current tariff from another own flat (tariffs only, rent is not copied).
+  landlordApi.post('/flats/:id/tariff/copy', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      if (!(await ensureFlatWritable(req, res, flat))) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+
+      const sourceId = Number(body.source_flat_id);
+      if (!Number.isInteger(sourceId) || sourceId <= 0) {
+        return res.status(400).json({ error: 'Выберите квартиру-источник тарифов.' });
+      }
+      if (sourceId === flat.id) {
+        return res.status(400).json({ error: 'Нельзя перенести тарифы из этой же квартиры.' });
+      }
+      const sourceFlat = await queries.getFlat(sourceId);
+      if (!sourceFlat || !canManageFlat(req.dbUser, sourceFlat)) {
+        return res.status(400).json({ error: 'Квартира-источник тарифов не найдена.' });
+      }
+      const sourceTariff = await queries.getCurrentTariff(sourceId);
+      if (!sourceTariff) {
+        return res.status(400).json({ error: 'У квартиры-источника не настроены тарифы.' });
+      }
+
+      let effectiveDate;
+      if (body.effective_from) {
+        const raw = String(body.effective_from).trim();
+        const isoDate = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : parseDateInput(raw);
+        if (!isoDate || !isValidIsoDate(isoDate)) {
+          return res.status(400).json({ error: 'Некорректная дата начала действия тарифа.' });
+        }
+        effectiveDate = toFirstDayOfMonth(isoDate);
+      } else {
+        effectiveDate = `${dateStrInTz(new Date(), config.TIMEZONE).slice(0, 7)}-01`;
+      }
+      if (!isCurrentOrFutureMonth(effectiveDate)) {
+        return res.status(400).json({ error: 'Дата не может быть раньше первого числа текущего месяца.' });
+      }
+
+      const currentTariff = await queries.getCurrentTariff(flat.id);
+      if (currentTariff && queries.tariffsEqual(currentTariff, sourceTariff)) {
+        return res.status(400).json({ error: `Тарифы уже совпадают с квартирой «${sourceFlat.name}».` });
+      }
+
+      const copiedData = queries.tariffDataFromRecord(sourceTariff);
+      const saved = await queries.createTariffRecord(flat.id, copiedData, effectiveDate);
+      const msg = tariffChangeMessage(flat, 'all', currentTariff, copiedData, effectiveDate);
+      await notifyFlatTenants(bot, flat.id, msg);
+      return res.status(201).json({
+        tariff: saved,
+        source_flat: { id: sourceFlat.id, name: sourceFlat.name },
+      });
+    } catch (e) { next(e); }
+  });
+
   // ---- Rent ----
   landlordApi.put('/flats/:id/rent', async (req, res, next) => {
     try {
       const flat = await getOwnedFlat(req, res);
       if (!flat) return;
-      if (!(await ensureActiveSubscription(req, res))) return;
+      if (!(await ensureFlatWritable(req, res, flat))) return;
       const enabled = !!(req.body && req.body.rent_enabled);
       const rawAmount = req.body && req.body.rent_amount !== undefined ? req.body.rent_amount : 0;
       const amount = parseNonNegative(rawAmount);
@@ -885,7 +981,7 @@ function createApp(bot) {
     try {
       const flat = await getOwnedFlat(req, res);
       if (!flat) return;
-      if (!(await ensureActiveSubscription(req, res))) return;
+      if (!(await ensureFlatWritable(req, res, flat))) return;
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const electricity = parseNonNegative(body.electricity);
       const water = parseNonNegative(body.water);
@@ -898,27 +994,34 @@ function createApp(bot) {
     } catch (e) { next(e); }
   });
 
-  // ---- Submit readings on behalf of a flat without active tenants ----
+  // ---- Submit / recalculate readings for the current month ----
+  // The landlord may submit even when active tenants exist; the last submission wins.
   landlordApi.post('/flats/:id/readings', async (req, res, next) => {
     try {
       const flat = await getOwnedFlat(req, res);
       if (!flat) return;
-      if (!(await ensureActiveSubscription(req, res))) return;
-      const activeTenants = await queries.getTenantsForFlat(flat.id);
-      if (activeTenants.length > 0) {
-        return res.status(400).json({ error: 'В этой квартире есть активные арендаторы. Они должны самостоятельно передавать показания.' });
-      }
+      if (!(await ensureFlatWritable(req, res, flat))) return;
+      let result;
       try {
-        const result = await readingsLib.submitReadings({
+        result = await readingsLib.submitReadings({
           flatId: flat.id,
           values: req.body || {},
           submittedBy: req.dbUser.user_id,
         });
-        return res.status(201).json({ ok: true, ...result });
       } catch (e) {
         if (e instanceof readingsLib.InputError) return res.status(400).json({ error: e.message });
         throw e;
       }
+
+      // Active tenants are notified that the landlord submitted/replaced the month's readings.
+      const tenantMsg = `📋 Арендодатель передал показания за ${result.month}\n`
+        + `Квартира: ${flat.name} (№${flat.id})\n\n`
+        + `Детализация:\n${result.description}\n\n`
+        + `Итого начислено: ${formatMoney(result.total)}\n`
+        + `Текущий баланс: ${formatMoney(result.balance)}`;
+      await notifyFlatTenants(bot, flat.id, tenantMsg);
+
+      return res.status(201).json({ ok: true, ...result });
     } catch (e) { next(e); }
   });
 
@@ -927,14 +1030,17 @@ function createApp(bot) {
     try {
       const flat = await getOwnedFlat(req, res);
       if (!flat) return;
-      if (!(await ensureActiveSubscription(req, res))) return;
+      if (!(await ensureFlatWritable(req, res, flat))) return;
 
       if (req.dbUser.role !== 'super_admin') {
         const sub = await queries.getSubscription(req.dbUser.user_id);
-        if (queries.isFreePlan(sub)) {
+        if (!queries.isExtendedActive(sub)) {
           const tenantCount = await queries.countTenantsForAdmin(req.dbUser.user_id);
           if (tenantCount >= queries.FREE_PLAN_MAX_TENANTS) {
-            return res.status(400).json({ error: `Бесплатный тариф позволяет пригласить не более ${queries.FREE_PLAN_MAX_TENANTS} арендатора. Оформите подписку через /support для снятия ограничений.` });
+            if (queries.isExtendedPlan(sub)) {
+              return res.status(400).json({ error: `Срок расширенного доступа истёк. Продлите его через /support, чтобы приглашать новых арендаторов (базовый тариф — не более ${queries.FREE_PLAN_MAX_TENANTS} арендатора).` });
+            }
+            return res.status(400).json({ error: `Базовый тариф позволяет пригласить не более ${queries.FREE_PLAN_MAX_TENANTS} арендатора. Чтобы приглашать больше арендаторов, подключите расширенный доступ через /support.` });
           }
         }
       }
@@ -956,7 +1062,6 @@ function createApp(bot) {
 
   landlordApi.delete('/tenants/:id', async (req, res, next) => {
     try {
-      if (!(await ensureActiveSubscription(req, res))) return;
       const targetId = Number(req.params.id);
       if (!Number.isInteger(targetId) || targetId < 1) {
         return res.status(400).json({ error: 'Некорректный ID арендатора.' });
@@ -969,6 +1074,7 @@ function createApp(bot) {
       if (!flat || !canManageFlat(req.dbUser, flat)) {
         return res.status(403).json({ error: 'Этот арендатор не принадлежит вашим квартирам.' });
       }
+      if (!(await ensureFlatWritable(req, res, flat))) return;
       await queries.deleteUser(targetId);
       return res.json({ deleted: targetId });
     } catch (e) { next(e); }
@@ -1001,11 +1107,12 @@ function createApp(bot) {
       const flat = await getTenantFlat(req, res);
       if (!flat) return;
       const mk = monthKey();
-      const [balance, latestReadings, transactions, state] = await Promise.all([
+      const [balance, latestReadings, transactions, state, monthAccrual] = await Promise.all([
         queries.getBalance(flat.id),
         queries.getLatestReadings(flat.id),
         queries.getTransactions(flat.id, 8),
         readingsLib.getSubmissionState(flat.id, mk),
+        queries.getAccrualForMonth(flat.id, mk),
       ]);
       return res.json({
         flat: {
@@ -1030,6 +1137,7 @@ function createApp(bot) {
         can_submit: state.can_submit,
         block_reason: state.block_reason,
         landlord_subscription_active: state.landlord_subscription_active,
+        month_accrual: monthAccrual || null,
         recent: transactions,
       });
     } catch (e) { next(e); }
@@ -1039,11 +1147,16 @@ function createApp(bot) {
     try {
       const flat = await getTenantFlat(req, res);
       if (!flat) return;
-      const state = await readingsLib.getSubmissionState(flat.id, monthKey());
-      const balance = await queries.getBalance(flat.id);
+      const mk = monthKey();
+      const state = await readingsLib.getSubmissionState(flat.id, mk);
+      const [balance, accrual] = await Promise.all([
+        queries.getBalance(flat.id),
+        queries.getAccrualForMonth(flat.id, mk),
+      ]);
       return res.json({
         ...buildReadingsContext(state),
         balance,
+        accrual: accrual || null,
       });
     } catch (e) { next(e); }
   });
@@ -1053,12 +1166,10 @@ function createApp(bot) {
       const flat = await getTenantFlat(req, res);
       if (!flat) return;
 
-      // Same rule as the bot: submission is blocked when the landlord's subscription has expired.
-      if (flat.admin_user_id) {
-        const sub = await queries.getSubscription(flat.admin_user_id);
-        if (sub && !queries.isSubscriptionActive(sub)) {
-          return res.status(403).json({ error: 'Передача показаний недоступна — подписка арендодателя истекла. Обратитесь к арендодателю.' });
-        }
+      // Same rule as the bot: an extra flat that became read-only after the extended
+      // access expired does not accept readings. The base flat is never blocked.
+      if (flat.admin_user_id && await queries.isFlatLockedForAdmin(flat.admin_user_id, flat.id)) {
+        return res.status(403).json({ error: 'Передача показаний недоступна — у арендодателя истёк расширенный доступ. Обратитесь к арендодателю.' });
       }
 
       let result;
@@ -1108,12 +1219,13 @@ function createApp(bot) {
     try {
       const flat = await getTenantFlat(req, res);
       if (!flat) return;
-      const [balance, currentTariff, tariffs, readings, latestReadings] = await Promise.all([
+      const [balance, currentTariff, tariffs, readings, latestReadings, monthAccrual] = await Promise.all([
         queries.getBalance(flat.id),
         queries.getCurrentTariff(flat.id),
         queries.getFlatTariffHistory(flat.id, 24),
         queries.getFlatReadings(flat.id, 36),
         queries.getLatestReadings(flat.id),
+        queries.getAccrualForMonth(flat.id, monthKey()),
       ]);
       return res.json({
         flat: {
@@ -1128,6 +1240,7 @@ function createApp(bot) {
         tariffs,
         readings,
         latest_readings: latestReadings || null,
+        month_accrual: monthAccrual || null,
       });
     } catch (e) { next(e); }
   });

@@ -3,7 +3,7 @@ const { query, queryOne, queryAll, db } = require('./db');
 const { prevMonthKey, monthKey, generateToken, parseDateInput, dateStrInTz } = require('./utils');
 const config = require('./config');
 
-// Free plan: any registered landlord gets 1 flat and 1 tenant.
+// Base (free) plan: always available, 1 flat and 1 tenant.
 const FREE_PLAN_MAX_FLATS = 1;
 const FREE_PLAN_MAX_TENANTS = 1;
 
@@ -11,13 +11,10 @@ function round2(value) {
   return Math.round((Number(value) || 0) * 100) / 100;
 }
 
-// Scheduled deletion date for a subscription; free/never-ending plans have none.
-function subscriptionDeletionDate(endDate) {
-  if (!endDate || String(endDate).startsWith('9999')) return null;
-  const d = new Date(endDate);
-  if (Number.isNaN(d.getTime())) return null;
-  d.setMonth(d.getMonth() + 3);
-  return dateStrInTz(d, config.TIMEZONE);
+// Data is never deleted automatically: base access is free and unlimited in time,
+// and expired extended access only makes extra flats read-only.
+function subscriptionDeletionDate() {
+  return null;
 }
 
 // ---- Users ----
@@ -179,6 +176,47 @@ async function getTariffForMonth(flatId, monthKeyStr) {
   );
 }
 
+// Plain tariff values from a tariff_history row, ready for createTariffRecord.
+// Used when copying a tariff snapshot into another flat (rent is stored on the flat and is not copied).
+function tariffDataFromRecord(record) {
+  if (!record) return null;
+  const tiered = (Number(record.electricity_tariff2) || 0) > 0 || (Number(record.electricity_tariff3) || 0) > 0;
+  return {
+    water: Number(record.water) || 0,
+    gas: Number(record.gas) || 0,
+    tko: Number(record.tko) || 0,
+    uk: Number(record.uk) || 0,
+    caprepair: Number(record.caprepair) || 0,
+    electricity_threshold1: tiered ? (Number(record.electricity_threshold1) || 150) : 999999,
+    electricity_threshold2: tiered ? (Number(record.electricity_threshold2) || 800) : 999999,
+    electricity_tariff1: Number(record.electricity_tariff1) || 0,
+    electricity_tariff2: tiered ? (Number(record.electricity_tariff2) || 0) : 0,
+    electricity_tariff3: tiered ? (Number(record.electricity_tariff3) || 0) : 0,
+  };
+}
+
+// Compare two tariffs by effective values (thresholds are ignored for single-rate electricity).
+function tariffsEqual(a, b) {
+  const na = tariffDataFromRecord(a);
+  const nb = tariffDataFromRecord(b);
+  if (!na || !nb) return false;
+  return Object.keys(na).every((key) => Number(na[key]) === Number(nb[key]));
+}
+
+// Landlord's flats that have a configured tariff, ordered from the earliest flat.
+async function listTariffSources(adminUserId) {
+  const flats = await queryAll(
+    'SELECT id, name, created_at FROM flats WHERE admin_user_id = ? ORDER BY id ASC',
+    [adminUserId]
+  );
+  const out = [];
+  for (const flat of flats) {
+    const tariff = await getCurrentTariff(flat.id);
+    if (tariff) out.push({ id: flat.id, name: flat.name, created_at: flat.created_at, current_tariff: tariff });
+  }
+  return out;
+}
+
 // Check if a tariff change exists within the given month
 async function isIntervalMonth(flatId, monthKeyStr) {
   const [m, y] = monthKeyStr.split('.').map(Number);
@@ -223,45 +261,62 @@ async function createDefaultTariff(flatId) {
 }
 
 // ---- Meter Readings ----
+// Reading rows carry the author role (tenant / admin / super_admin) for the UI.
 async function getReadings(flatId, mk) {
   return queryOne(
-    `SELECT * FROM meter_readings WHERE flat_id = ? AND month = ? ORDER BY submitted_at DESC LIMIT 1`,
+    `SELECT mr.*, u.role AS submitted_by_role
+       FROM meter_readings mr
+       LEFT JOIN users u ON u.user_id = mr.submitted_by
+      WHERE mr.flat_id = ? AND mr.month = ?
+      ORDER BY mr.submitted_at DESC, mr.id DESC LIMIT 1`,
     [flatId, mk]
   );
 }
 
 async function getLatestReadings(flatId) {
   return queryOne(
-    `SELECT * FROM meter_readings WHERE flat_id = ? ORDER BY month DESC, submitted_at DESC LIMIT 1`,
+    `SELECT mr.*, u.role AS submitted_by_role
+       FROM meter_readings mr
+       LEFT JOIN users u ON u.user_id = mr.submitted_by
+      WHERE mr.flat_id = ?
+      ORDER BY mr.month DESC, mr.submitted_at DESC, mr.id DESC LIMIT 1`,
     [flatId]
   );
 }
 
 async function getAllReadingsForMonth(flatId, mk) {
   return queryAll(
-    `SELECT * FROM meter_readings WHERE flat_id = ? AND month = ? ORDER BY submitted_at ASC`,
+    `SELECT mr.*, u.role AS submitted_by_role
+       FROM meter_readings mr
+       LEFT JOIN users u ON u.user_id = mr.submitted_by
+      WHERE mr.flat_id = ? AND mr.month = ?
+      ORDER BY mr.submitted_at ASC, mr.id ASC`,
     [flatId, mk]
   );
 }
 
-async function upsertReadings(flatId, mk, readings, prevReadings, isInterval) {
+// Saves the month's readings. The last submission wins: for a normal month the
+// existing row is updated (author and submission time move to the latest one),
+// for an interval month a new row is appended.
+async function upsertReadings(flatId, mk, readings, prevReadings, isInterval, submittedBy = null) {
   const nowIso = new Date().toISOString();
+  const author = submittedBy === undefined ? null : submittedBy;
   if (isInterval) {
     // Interval month: always insert a new row
     return queryOne(
       `INSERT INTO meter_readings
-       (flat_id, month, electricity, water, gas, previous_electricity, previous_water, previous_gas, submitted_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING *`,
+       (flat_id, month, electricity, water, gas, previous_electricity, previous_water, previous_gas, submitted_at, updated_at, submitted_by)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING *`,
       [
         flatId, mk, readings.electricity, readings.water, readings.gas,
         prevReadings.electricity, prevReadings.water, prevReadings.gas,
-        nowIso, nowIso,
+        nowIso, nowIso, author,
       ]
     );
   }
   // Normal month: upsert (one row per month)
   const existing = await queryOne(
-    'SELECT * FROM meter_readings WHERE flat_id = ? AND month = ? ORDER BY submitted_at DESC LIMIT 1',
+    'SELECT * FROM meter_readings WHERE flat_id = ? AND month = ? ORDER BY submitted_at DESC, id DESC LIMIT 1',
     [flatId, mk]
   );
   if (existing) {
@@ -269,23 +324,23 @@ async function upsertReadings(flatId, mk, readings, prevReadings, isInterval) {
       `UPDATE meter_readings SET
         electricity = ?, water = ?, gas = ?,
         previous_electricity = ?, previous_water = ?, previous_gas = ?,
-        updated_at = ?
+        submitted_at = ?, updated_at = ?, submitted_by = ?
        WHERE id = ? RETURNING *`,
       [
         readings.electricity, readings.water, readings.gas,
         prevReadings.electricity, prevReadings.water, prevReadings.gas,
-        nowIso, existing.id,
+        nowIso, nowIso, author, existing.id,
       ]
     );
   }
   return queryOne(
     `INSERT INTO meter_readings
-     (flat_id, month, electricity, water, gas, previous_electricity, previous_water, previous_gas, submitted_at, updated_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING *`,
+     (flat_id, month, electricity, water, gas, previous_electricity, previous_water, previous_gas, submitted_at, updated_at, submitted_by)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING *`,
     [
       flatId, mk, readings.electricity, readings.water, readings.gas,
       prevReadings.electricity, prevReadings.water, prevReadings.gas,
-      nowIso, nowIso,
+      nowIso, nowIso, author,
     ]
   );
 }
@@ -445,7 +500,40 @@ async function createFreeSubscription(adminUserId) {
 }
 
 function isFreePlan(sub) {
-  return !!sub && sub.max_flats != null && Number(sub.max_flats) <= FREE_PLAN_MAX_FLATS;
+  return !sub || sub.max_flats == null || Number(sub.max_flats) <= FREE_PLAN_MAX_FLATS;
+}
+
+// Extended plan: bought access to more flats than the base limit.
+function isExtendedPlan(sub) {
+  return !!sub && sub.max_flats != null && Number(sub.max_flats) > FREE_PLAN_MAX_FLATS;
+}
+
+// Extended features are available only while the extended plan has not expired.
+function isExtendedActive(sub) {
+  if (!isExtendedPlan(sub)) return false;
+  return isSubscriptionActive(sub);
+}
+
+// Maximum number of flats available right now (base limit if extended is not active).
+function getEffectiveFlatLimit(sub) {
+  return isExtendedActive(sub) ? Number(sub.max_flats) : FREE_PLAN_MAX_FLATS;
+}
+
+// The first (earliest) flat of a landlord stays fully functional on the base plan.
+async function getBasicFlatId(adminUserId) {
+  const row = await queryOne(
+    'SELECT id FROM flats WHERE admin_user_id = ? ORDER BY id ASC LIMIT 1',
+    [adminUserId]
+  );
+  return row ? row.id : null;
+}
+
+// Extra flats beyond the base one become read-only when extended access has expired.
+async function isFlatLockedForAdmin(adminUserId, flatId) {
+  const sub = await getSubscription(adminUserId);
+  if (isExtendedActive(sub)) return false;
+  const basicId = await getBasicFlatId(adminUserId);
+  return basicId !== null && Number(flatId) !== Number(basicId);
 }
 
 async function updateSubscription(adminUserId, endDate, maxFlats) {
@@ -594,6 +682,9 @@ async function listLandlordsWithStats() {
     total_balance: round2(row.total_balance),
     subscription_active: isSubscriptionActive(row),
     free_plan: isFreePlan(row),
+    extended: isExtendedPlan(row),
+    extended_active: isExtendedActive(row),
+    plan: isExtendedPlan(row) ? 'extended' : 'basic',
   }));
 }
 
@@ -630,7 +721,11 @@ async function getFlatDetail(flatId) {
     [flatId]
   );
   const readings = await queryAll(
-    `SELECT * FROM meter_readings WHERE flat_id = ? ORDER BY month DESC, submitted_at DESC LIMIT 120`,
+    `SELECT mr.*, u.role AS submitted_by_role
+       FROM meter_readings mr
+       LEFT JOIN users u ON u.user_id = mr.submitted_by
+      WHERE mr.flat_id = ?
+      ORDER BY mr.month DESC, mr.submitted_at DESC, mr.id DESC LIMIT 120`,
     [flatId]
   );
   const transactions = await queryAll(
@@ -766,8 +861,11 @@ async function getFlatTariffHistory(flatId, limit = 24) {
 
 async function getFlatReadings(flatId, limit = 60) {
   return queryAll(
-    `SELECT * FROM meter_readings WHERE flat_id = ?
-      ORDER BY month DESC, submitted_at DESC, id DESC LIMIT ?`,
+    `SELECT mr.*, u.role AS submitted_by_role
+       FROM meter_readings mr
+       LEFT JOIN users u ON u.user_id = mr.submitted_by
+      WHERE mr.flat_id = ?
+      ORDER BY mr.month DESC, mr.submitted_at DESC, mr.id DESC LIMIT ?`,
     [flatId, Math.min(Math.max(Number(limit) || 60, 1), 500)]
   );
 }
@@ -792,7 +890,7 @@ async function getActiveTenantInvite(flatId) {
   );
 }
 
-async function listLandlordFlats(adminUserId, mk) {
+async function listLandlordFlats(adminUserId, mk, unlimited = false) {
   const rows = await queryAll(
     `SELECT f.*,
             (SELECT COUNT(*) FROM users t WHERE t.flat_id = f.id AND t.role = 'tenant') AS tenant_count,
@@ -803,10 +901,17 @@ async function listLandlordFlats(adminUserId, mk) {
       ORDER BY f.id ASC`,
     [mk, adminUserId]
   );
+  let basicId = rows.length ? rows[0].id : null;
+  let lockedFrom = null;
+  if (!unlimited) {
+    const sub = await getSubscription(adminUserId);
+    if (!isExtendedActive(sub)) lockedFrom = basicId;
+  }
   return rows.map((row) => ({
     ...row,
     balance: round2(row.balance),
     has_month_reading: row.month_readings_count > 0,
+    is_locked: lockedFrom !== null && row.id !== lockedFrom,
   }));
 }
 
@@ -907,6 +1012,9 @@ module.exports = {
   isIntervalMonth,
   createTariffRecord,
   createDefaultTariff,
+  tariffDataFromRecord,
+  tariffsEqual,
+  listTariffSources,
   getReadings,
   getLatestReadings,
   getAllReadingsForMonth,
@@ -931,6 +1039,11 @@ module.exports = {
   listAllSubscriptions,
   isSubscriptionActive,
   isFreePlan,
+  isExtendedPlan,
+  isExtendedActive,
+  getEffectiveFlatLimit,
+  getBasicFlatId,
+  isFlatLockedForAdmin,
   FREE_PLAN_MAX_FLATS,
   FREE_PLAN_MAX_TENANTS,
   countTenantsForAdmin,
