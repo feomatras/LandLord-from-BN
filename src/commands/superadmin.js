@@ -18,6 +18,7 @@ const session = require('../session');
 const config = require('../config');
 const adminCmd = require('./admin');
 const { getWebAppUrl } = require('../webapp/url');
+const obs = require('../observability');
 
 async function superAdminStart(ctx, user) {
   const flats = await queries.listFlatsForAdmin(user.user_id);
@@ -61,7 +62,7 @@ async function superAdminStart(ctx, user) {
   msg += `/globalstats — общая статистика\n`;
   msg += `/backup — резервная копия БД\n`;
   msg += `/panel или кнопка «📱 Открыть приложение» — веб-панель управления\n`;
-  msg += `В меню остались только основные кнопки: «💰 Платёж», «📥 Показания», «💳 Баланс», «🔗 Пригласить арендодателя». Остальное — командами (/invite_tenant, /flats, /history, /tariffs, /support, ...) или в приложении.\n`;
+  msg += `В меню остались только основные кнопки: «💰 Платёж», «📥 Показания», «💳 Баланс», «🔗 Пригласить арендодателя», «🆘 Поддержка». Остальное — командами (/invite_tenant, /flats, /history, /tariffs, /support, ...) или в приложении.\n`;
   msg += `/cancel — отменить текущее действие\n`;
   msg += `/help — подробная инструкция`;
   await ctx.reply(msg, keyboards.adminMainMenu('super_admin'));
@@ -202,9 +203,21 @@ async function removeUser(ctx, user) {
 
   if (targetUser.role === 'admin') {
     await queries.deleteUserAndData(targetId);
+    obs.logAudit({
+      actorId: user.user_id, actorRole: user.role, action: 'user.delete',
+      entityType: 'user', entityId: targetId,
+      summary: `Удалён арендодатель #${targetId} вместе с квартирами (бот)`,
+      meta: { role: 'admin' }, source: 'bot',
+    });
     await ctx.reply(`✅ Арендодатель ${targetId} и все его квартиры удалены из базы данных.`);
   } else {
     await queries.deleteUser(targetId);
+    obs.logAudit({
+      actorId: user.user_id, actorRole: user.role, action: 'user.delete',
+      entityType: 'user', entityId: targetId, flatId: targetUser.flat_id || null,
+      summary: `Удалён пользователь #${targetId} (${targetUser.role}) (бот)`,
+      meta: { role: targetUser.role }, source: 'bot',
+    });
     await ctx.reply(`✅ Арендатор ${targetId} удалён из базы данных. Показания и транзакции сохранены в истории квартиры.`);
   }
 }
@@ -218,6 +231,13 @@ async function toggleUser(ctx, user) {
 
   const updated = await queries.toggleUserActive(targetId);
   const status = updated.is_active ? 'активна' : 'неактивна';
+  obs.logAudit({
+    actorId: user.user_id, actorRole: user.role,
+    action: updated.is_active ? 'user.unblock' : 'user.block',
+    entityType: 'user', entityId: targetId, flatId: targetUser.flat_id || null,
+    summary: `Учётная запись #${targetId} ${updated.is_active ? 'активирована' : 'деактивирована'} (бот)`,
+    meta: { role: targetUser.role }, source: 'bot',
+  });
   await ctx.reply(`✅ Учётная запись ${targetId} теперь ${status}.`);
   try {
     await ctx.telegram.sendMessage(
@@ -248,6 +268,12 @@ async function replyToUser(ctx, user) {
       `📨 Ответ поддержки:\n\n${replyText}`
     );
     await ctx.reply(`✅ Ответ отправлен пользователю ${targetId}.`);
+    obs.logAudit({
+      actorId: user.user_id, actorRole: user.role, action: 'support.reply',
+      entityType: 'user', entityId: targetId,
+      summary: `Ответ поддержки пользователю #${targetId} (бот)`,
+      source: 'bot',
+    });
   } catch (e) {
     await ctx.reply('Не удалось отправить ответ. Возможно, пользователь заблокировал бота.');
   }
@@ -313,6 +339,13 @@ async function handleInviteAdminInput(ctx, user, bot) {
       maxFlats = n;
     }
     const token = await queries.createInviteToken('admin', null, sess.subEndDate, maxFlats);
+    obs.logAudit({
+      actorId: user.user_id, actorRole: user.role, action: 'invite.create',
+      entityType: 'invite', entityId: token.id,
+      summary: `Создано приглашение арендодателя (бот, лимит ${maxFlats || 1} кв.${sess.subEndDate ? `, до ${sess.subEndDate}` : ''})`,
+      meta: { role: 'admin', max_flats: maxFlats, end_date: sess.subEndDate || null },
+      source: 'bot',
+    });
     const link = `https://t.me/${config.BOT_USERNAME}?start=${token.token}`;
     session.clearSession(user.user_id);
     let msg = `🔗 Ссылка-приглашение для арендодателя:\n${link}\n\nСрок действия: 7 дней.\n`;
@@ -365,6 +398,13 @@ async function manageSubscription(ctx, user) {
   } else {
     await queries.createSubscription(targetUserId, normalizedEndDate, maxFlats);
   }
+  obs.logAudit({
+    actorId: user.user_id, actorRole: user.role, action: 'subscription.update',
+    entityType: 'user', entityId: targetUserId,
+    summary: `Тариф арендодателя #${targetUserId}: до ${maxFlats} кв., ${normalizedEndDate === '9999-12-31' ? 'бессрочно' : `до ${normalizedEndDate}`} (бот)`,
+    meta: { max_flats: maxFlats, end_date: normalizedEndDate, previous: existing ? { max_flats: existing.max_flats, end_date: existing.end_date } : null },
+    source: 'bot',
+  });
   const planLine = maxFlats <= queries.FREE_PLAN_MAX_FLATS
     ? `Тариф: Базовый (бессрочно)`
     : `Тариф: Расширенный\nДо: ${formatDate(normalizedEndDate)}`;
@@ -453,6 +493,13 @@ async function handleAddAdminInput(ctx, user, bot) {
     }
     await queries.createUser(sess.targetId, 'admin');
     await queries.createSubscription(sess.targetId, sess.endDate, maxFlats);
+    obs.logAudit({
+      actorId: user.user_id, actorRole: user.role, action: 'user.create',
+      entityType: 'user', entityId: sess.targetId,
+      summary: `Добавлен арендодатель #${sess.targetId} вручную (лимит ${maxFlats} кв., до ${sess.endDate})`,
+      meta: { role: 'admin', max_flats: maxFlats, end_date: sess.endDate },
+      source: 'bot',
+    });
     session.clearSession(user.user_id);
     await ctx.reply(
       `✅ Арендодатель добавлен.\nID: ${sess.targetId}\nПодписка до: ${formatDate(sess.endDate)}\nЛимит квартир: ${maxFlats}`,

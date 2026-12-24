@@ -3,6 +3,14 @@ const { query, queryOne, queryAll, db } = require('./db');
 const { prevMonthKey, monthKey, generateToken, parseDateInput, dateStrInTz } = require('./utils');
 const config = require('./config');
 
+// SQL expression for chronological sorting of MM.YYYY months (text sort breaks across years).
+const MONTH_SORT_SQL = "(CAST(substr(mr.month, 4, 4) AS INTEGER) * 100 + CAST(substr(mr.month, 1, 2) AS INTEGER))";
+function monthOrderValue(mk) {
+  if (typeof mk !== 'string') return null;
+  const m = /^(0[1-9]|1[0-2])\.(\d{4})$/.exec(mk);
+  return m ? (Number(m[2]) * 100 + Number(m[1])) : null;
+}
+
 // Base (free) plan: always available, 1 flat and 1 tenant.
 const FREE_PLAN_MAX_FLATS = 1;
 const FREE_PLAN_MAX_TENANTS = 1;
@@ -279,7 +287,7 @@ async function getLatestReadings(flatId) {
        FROM meter_readings mr
        LEFT JOIN users u ON u.user_id = mr.submitted_by
       WHERE mr.flat_id = ?
-      ORDER BY mr.month DESC, mr.submitted_at DESC, mr.id DESC LIMIT 1`,
+      ORDER BY ${MONTH_SORT_SQL} DESC, mr.submitted_at DESC, mr.id DESC LIMIT 1`,
     [flatId]
   );
 }
@@ -293,6 +301,107 @@ async function getAllReadingsForMonth(flatId, mk) {
       ORDER BY mr.submitted_at ASC, mr.id ASC`,
     [flatId, mk]
   );
+}
+
+async function getReadingById(readingId) {
+  return queryOne(
+    `SELECT mr.*, u.role AS submitted_by_role
+       FROM meter_readings mr
+       LEFT JOIN users u ON u.user_id = mr.submitted_by
+      WHERE mr.id = ?`,
+    [readingId]
+  );
+}
+
+async function getAllReadingsChronological(flatId) {
+  return queryAll(
+    `SELECT mr.*, u.role AS submitted_by_role
+       FROM meter_readings mr
+       LEFT JOIN users u ON u.user_id = mr.submitted_by
+      WHERE mr.flat_id = ?
+      ORDER BY ${MONTH_SORT_SQL} ASC, mr.submitted_at ASC, mr.id ASC`,
+    [flatId]
+  );
+}
+
+// Previous reading row strictly before the given month (chronological, any earlier month).
+async function getPreviousReadingBefore(flatId, mk, excludeId = null) {
+  const order = monthOrderValue(mk);
+  if (order === null) return null;
+  const params = [flatId, order];
+  let excludeSql = '';
+  if (excludeId !== null && excludeId !== undefined) {
+    excludeSql = ' AND mr.id != ?';
+    params.push(excludeId);
+  }
+  return queryOne(
+    `SELECT mr.*, u.role AS submitted_by_role
+       FROM meter_readings mr
+       LEFT JOIN users u ON u.user_id = mr.submitted_by
+      WHERE mr.flat_id = ? AND ${MONTH_SORT_SQL} < ?${excludeSql}
+      ORDER BY ${MONTH_SORT_SQL} DESC, mr.submitted_at DESC, mr.id DESC LIMIT 1`,
+    params
+  );
+}
+
+// First reading row strictly after the given month (chronological; earliest row of the next month).
+async function getNextReadingAfter(flatId, mk, excludeId = null) {
+  const order = monthOrderValue(mk);
+  if (order === null) return null;
+  const params = [flatId, order];
+  let excludeSql = '';
+  if (excludeId !== null && excludeId !== undefined) {
+    excludeSql = ' AND mr.id != ?';
+    params.push(excludeId);
+  }
+  return queryOne(
+    `SELECT mr.*, u.role AS submitted_by_role
+       FROM meter_readings mr
+       LEFT JOIN users u ON u.user_id = mr.submitted_by
+      WHERE mr.flat_id = ? AND ${MONTH_SORT_SQL} > ?${excludeSql}
+      ORDER BY ${MONTH_SORT_SQL} ASC, mr.submitted_at ASC, mr.id ASC LIMIT 1`,
+    params
+  );
+}
+
+async function getPreviousMonthWithReading(flatId, mk, excludeId = null) {
+  const row = await getPreviousReadingBefore(flatId, mk, excludeId);
+  return row ? row.month : null;
+}
+
+async function getNextMonthWithReading(flatId, mk, excludeId = null) {
+  const row = await getNextReadingAfter(flatId, mk, excludeId);
+  return row ? row.month : null;
+}
+
+async function getTariffChangesInMonth(flatId, mk) {
+  const [m, y] = mk.split('.').map(Number);
+  const firstDay = `${y}-${String(m).padStart(2, '0')}-01`;
+  const lastDayDate = new Date(y, m, 0);
+  const lastDay = `${y}-${String(m).padStart(2, '0')}-${String(lastDayDate.getDate()).padStart(2, '0')}`;
+  return queryAll(
+    `SELECT * FROM tariff_history
+      WHERE flat_id = ? AND effective_from >= ? AND effective_from <= ?
+      ORDER BY effective_from ASC, id ASC`,
+    [flatId, firstDay, lastDay]
+  );
+}
+
+async function updateReadingRow(readingId, fields) {
+  const allowed = [
+    'month', 'electricity', 'water', 'gas',
+    'previous_electricity', 'previous_water', 'previous_gas', 'updated_at',
+  ];
+  const keys = Object.keys(fields || {}).filter((k) => allowed.includes(k));
+  if (keys.length === 0) return getReadingById(readingId);
+  const setSql = keys.map((k) => `${k} = ?`).join(', ');
+  const params = keys.map((k) => fields[k]);
+  params.push(readingId);
+  return queryOne(`UPDATE meter_readings SET ${setSql} WHERE id = ? RETURNING *`, params);
+}
+
+async function deleteReadingRow(readingId) {
+  return queryOne('DELETE FROM meter_readings WHERE id = ? RETURNING *', [readingId]);
 }
 
 // Saves the month's readings. The last submission wins: for a normal month the
@@ -350,6 +459,15 @@ async function setInitialReadings(flatId, electricity, water, gas) {
   const existing = await getReadings(flatId, pmk);
   const nowIso = new Date().toISOString();
   if (existing) {
+    // Never silently overwrite real readings of the previous month: baseline rows
+    // are created without an author and without an accrual.
+    const accrual = await getAccrualForMonth(flatId, pmk);
+    const isActual = (existing.submitted_by !== null && existing.submitted_by !== undefined) || !!accrual;
+    if (isActual) {
+      const err = new Error('За прошлый месяц уже есть переданные показания. Исправьте их в истории показаний.');
+      err.code = 'readings_initial_conflict';
+      throw err;
+    }
     return queryOne(
       `UPDATE meter_readings SET
         electricity = ?, water = ?, gas = ?,
@@ -725,7 +843,7 @@ async function getFlatDetail(flatId) {
        FROM meter_readings mr
        LEFT JOIN users u ON u.user_id = mr.submitted_by
       WHERE mr.flat_id = ?
-      ORDER BY mr.month DESC, mr.submitted_at DESC, mr.id DESC LIMIT 120`,
+      ORDER BY ${MONTH_SORT_SQL} DESC, mr.submitted_at DESC, mr.id DESC LIMIT 120`,
     [flatId]
   );
   const transactions = await queryAll(
@@ -865,7 +983,7 @@ async function getFlatReadings(flatId, limit = 60) {
        FROM meter_readings mr
        LEFT JOIN users u ON u.user_id = mr.submitted_by
       WHERE mr.flat_id = ?
-      ORDER BY mr.month DESC, mr.submitted_at DESC, mr.id DESC LIMIT ?`,
+      ORDER BY ${MONTH_SORT_SQL} DESC, mr.submitted_at DESC, mr.id DESC LIMIT ?`,
     [flatId, Math.min(Math.max(Number(limit) || 60, 1), 500)]
   );
 }
@@ -976,6 +1094,386 @@ async function getLandlordOverviewStats(adminUserId, mk) {
   };
 }
 
+// ---- Observability: audit log ----
+
+function safeJsonParse(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'object') return value;
+  try { return JSON.parse(value); } catch (e) { return null; }
+}
+
+function auditFilters({ action, actorId, source, search, flatId, from, to } = {}) {
+  const where = [];
+  const params = [];
+  if (action) { where.push('a.action = ?'); params.push(String(action)); }
+  if (actorId) { where.push('(a.actor_user_id = ? OR a.on_behalf_user_id = ?)'); params.push(Number(actorId), Number(actorId)); }
+  if (source) { where.push('a.source = ?'); params.push(String(source)); }
+  if (flatId) { where.push('a.flat_id = ?'); params.push(Number(flatId)); }
+  if (from) { where.push('a.created_at >= ?'); params.push(`${String(from)} 00:00:00`); }
+  if (to) { where.push('a.created_at <= ?'); params.push(`${String(to)} 23:59:59`); }
+  if (search) {
+    const q = `%${String(search).trim()}%`;
+    where.push('(a.summary LIKE ? OR a.action LIKE ? OR a.entity_id LIKE ? OR CAST(a.actor_user_id AS TEXT) LIKE ? OR CAST(a.on_behalf_user_id AS TEXT) LIKE ? OR CAST(a.flat_id AS TEXT) LIKE ?)');
+    params.push(q, q, q, q, q, q);
+  }
+  return { where, params };
+}
+
+async function listAuditLog(options = {}) {
+  const limit = Math.min(Math.max(Number(options.limit) || 50, 1), 200);
+  const offset = Math.max(Number(options.offset) || 0, 0);
+  const { where, params } = auditFilters(options);
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const totalRow = await queryOne(`SELECT COUNT(*) AS count FROM audit_log a ${clause}`, params);
+  const rows = await queryAll(
+    `SELECT a.*,
+            au.is_active AS actor_active,
+            ou.is_active AS on_behalf_active
+       FROM audit_log a
+       LEFT JOIN users au ON au.user_id = a.actor_user_id
+       LEFT JOIN users ou ON ou.user_id = a.on_behalf_user_id
+       ${clause}
+       ORDER BY a.created_at DESC, a.id DESC
+       LIMIT ? OFFSET ?`,
+    [...params, limit, offset]
+  );
+  return {
+    items: rows.map((row) => ({ ...row, details: safeJsonParse(row.details) })),
+    total: totalRow ? totalRow.count : 0,
+    limit,
+    offset,
+  };
+}
+
+async function getAuditFacets() {
+  const actions = await queryAll(
+    `SELECT action, COUNT(*) AS count FROM audit_log GROUP BY action ORDER BY count DESC, action ASC`
+  );
+  const sources = await queryAll(
+    `SELECT source, COUNT(*) AS count FROM audit_log GROUP BY source ORDER BY count DESC, source ASC`
+  );
+  return { actions, sources };
+}
+
+// ---- Observability: application errors ----
+
+async function listAppErrors(options = {}) {
+  const limit = Math.min(Math.max(Number(options.limit) || 50, 1), 200);
+  const offset = Math.max(Number(options.offset) || 0, 0);
+  const where = [];
+  const params = [];
+  const status = String(options.status || 'all');
+  if (status === 'open') where.push('resolved = 0');
+  else if (status === 'resolved') where.push('resolved = 1');
+  if (options.source) { where.push('source = ?'); params.push(String(options.source)); }
+  if (options.search) {
+    const q = `%${String(options.search).trim()}%`;
+    where.push('(message LIKE ? OR route LIKE ? OR context LIKE ? OR CAST(user_id AS TEXT) LIKE ?)');
+    params.push(q, q, q, q);
+  }
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const totalRow = await queryOne(`SELECT COUNT(*) AS count FROM app_errors ${clause}`, params);
+  const rows = await queryAll(
+    `SELECT * FROM app_errors ${clause}
+      ORDER BY resolved ASC, last_seen DESC, id DESC
+      LIMIT ? OFFSET ?`,
+    [...params, limit, offset]
+  );
+  return {
+    items: rows.map((row) => ({ ...row, context: safeJsonParse(row.context) })),
+    total: totalRow ? totalRow.count : 0,
+    limit,
+    offset,
+  };
+}
+
+async function getAppErrorCounts() {
+  const rows = await queryAll(
+    `SELECT resolved, COUNT(*) AS count, COALESCE(SUM(occurrences), 0) AS occurrences
+       FROM app_errors GROUP BY resolved`
+  );
+  const counts = { open: 0, resolved: 0, occurrences_open: 0, occurrences_resolved: 0 };
+  for (const row of rows) {
+    if (row.resolved) {
+      counts.resolved = row.count;
+      counts.occurrences_resolved = row.occurrences;
+    } else {
+      counts.open = row.count;
+      counts.occurrences_open = row.occurrences;
+    }
+  }
+  const dayRow = await queryOne(
+    `SELECT COUNT(*) AS count, COALESCE(SUM(occurrences), 0) AS occurrences
+       FROM app_errors WHERE last_seen >= datetime('now', '-1 day')`
+  );
+  const weekRow = await queryOne(
+    `SELECT COUNT(*) AS count, COALESCE(SUM(occurrences), 0) AS occurrences
+       FROM app_errors WHERE last_seen >= datetime('now', '-7 days')`
+  );
+  const sources = await queryAll(
+    `SELECT source, COUNT(*) AS count FROM app_errors GROUP BY source ORDER BY count DESC`
+  );
+  return {
+    ...counts,
+    total: counts.open + counts.resolved,
+    last_24h: dayRow ? dayRow.occurrences : 0,
+    last_7d: weekRow ? weekRow.occurrences : 0,
+    active_24h: dayRow ? dayRow.count : 0,
+    active_7d: weekRow ? weekRow.count : 0,
+    sources,
+  };
+}
+
+async function getAppErrorById(id) {
+  const row = await queryOne('SELECT * FROM app_errors WHERE id = ?', [id]);
+  return row ? { ...row, context: safeJsonParse(row.context) } : null;
+}
+
+async function setAppErrorResolved(id, resolved, resolvedBy = null) {
+  if (resolved) {
+    await query(
+      `UPDATE app_errors SET resolved = 1, resolved_at = CURRENT_TIMESTAMP, resolved_by = ? WHERE id = ?`,
+      [resolvedBy, id]
+    );
+  } else {
+    await query(
+      `UPDATE app_errors SET resolved = 0, resolved_at = NULL, resolved_by = NULL WHERE id = ?`,
+      [id]
+    );
+  }
+  return getAppErrorById(id);
+}
+
+// ---- Observability: analytics ----
+
+function monthKeyToYm(mk) {
+  if (!mk) return null;
+  const parts = String(mk).split('.');
+  if (parts.length !== 2) return null;
+  const m = Number(parts[0]);
+  const y = Number(parts[1]);
+  if (!Number.isInteger(m) || !Number.isInteger(y) || m < 1 || m > 12) return null;
+  return `${y}-${String(m).padStart(2, '0')}`;
+}
+
+async function getAnalytics(days = 30) {
+  const rangeDays = Math.min(Math.max(Math.floor(Number(days) || 30), 7), 365);
+  const today = dateStrInTz(new Date(), config.TIMEZONE);
+  const mk = monthKey();
+
+  const userRows = await queryAll(
+    `SELECT role, is_active, COUNT(*) AS count FROM users GROUP BY role, is_active`
+  );
+  const rolesMap = {};
+  for (const row of userRows) {
+    if (!rolesMap[row.role]) rolesMap[row.role] = { role: row.role, total: 0, active: 0, blocked: 0 };
+    rolesMap[row.role].total += row.count;
+    if (row.is_active) rolesMap[row.role].active += row.count;
+    else rolesMap[row.role].blocked += row.count;
+  }
+  const roles = Object.values(rolesMap).sort((a, b) => b.total - a.total);
+
+  const flatsRow = await queryOne(
+    `SELECT COUNT(*) AS count,
+            COALESCE(SUM(CASE WHEN balance > 0 THEN balance ELSE 0 END), 0) AS debt,
+            COALESCE(SUM(CASE WHEN balance < 0 THEN -balance ELSE 0 END), 0) AS overpay
+       FROM flats`
+  );
+  const extendedRow = await queryOne(
+    `SELECT COUNT(*) AS count FROM subscriptions WHERE max_flats > 1 AND end_date >= ?`,
+    [today]
+  );
+  const activeTenantsRow = await queryOne(
+    `SELECT COUNT(*) AS count FROM users WHERE role = 'tenant' AND is_active = 1`
+  );
+  const activeLandlordsRow = await queryOne(
+    `SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND is_active = 1`
+  );
+
+  // Period totals (last N days by creation time).
+  const since = `-${rangeDays} days`;
+  const accrualRow = await queryOne(
+    `SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count FROM transactions
+      WHERE type = 'accrual' AND created_at >= datetime('now', ?)`,
+    [since]
+  );
+  const paymentRow = await queryOne(
+    `SELECT COALESCE(SUM(-amount), 0) AS total, COUNT(*) AS count FROM transactions
+      WHERE type = 'payment' AND created_at >= datetime('now', ?)`,
+    [since]
+  );
+  const readingsRow = await queryOne(
+    `SELECT COUNT(*) AS count FROM meter_readings WHERE submitted_at >= datetime('now', ?)`,
+    [since]
+  );
+  const auditRow = await queryOne(
+    `SELECT COUNT(*) AS count FROM audit_log WHERE created_at >= datetime('now', ?)`,
+    [since]
+  );
+  const newUsersRow = await queryAll(
+    `SELECT role, COUNT(*) AS count FROM users WHERE created_at >= datetime('now', ?) GROUP BY role`,
+    [since]
+  );
+  const newUsers = { admin: 0, tenant: 0 };
+  for (const row of newUsersRow) newUsers[row.role] = row.count;
+
+  // Current month figures (billing month).
+  const monthRow = await queryOne(
+    `SELECT COALESCE(SUM(CASE WHEN type = 'accrual' THEN amount ELSE 0 END), 0) AS accrued,
+            COALESCE(SUM(CASE WHEN type = 'payment' THEN -amount ELSE 0 END), 0) AS paid
+       FROM transactions WHERE month = ?`,
+    [mk]
+  );
+  const monthReadingsRow = await queryOne(
+    `SELECT COUNT(*) AS count FROM meter_readings WHERE month = ?`, [mk]
+  );
+
+  // Last 12 months buckets.
+  const months = [];
+  const now = new Date();
+  for (let i = 11; i >= 0; i -= 1) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+    const ym = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    months.push({
+      month: ym,
+      accruals: 0,
+      payments: 0,
+      readings: 0,
+      new_landlords: 0,
+      new_tenants: 0,
+      audit_actions: 0,
+    });
+  }
+  const monthIndex = new Map(months.map((m, i) => [m.month, i]));
+  const oldestYm = months[0].month;
+
+  const txnByMonth = await queryAll(
+    `SELECT month, type, COALESCE(SUM(amount), 0) AS total
+       FROM transactions
+      WHERE type IN ('accrual', 'payment')
+      GROUP BY month, type`
+  );
+  for (const row of txnByMonth) {
+    const ym = monthKeyToYm(row.month);
+    if (!ym || !monthIndex.has(ym)) continue;
+    const bucket = months[monthIndex.get(ym)];
+    if (row.type === 'accrual') bucket.accruals = round2(row.total);
+    else bucket.payments = round2(-row.total);
+  }
+
+  const readingsByMonth = await queryAll(
+    `SELECT month, COUNT(*) AS count FROM meter_readings GROUP BY month`
+  );
+  for (const row of readingsByMonth) {
+    const ym = monthKeyToYm(row.month);
+    if (!ym || !monthIndex.has(ym)) continue;
+    months[monthIndex.get(ym)].readings = row.count;
+  }
+
+  const usersByMonth = await queryAll(
+    `SELECT substr(created_at, 1, 7) AS ym, role, COUNT(*) AS count
+       FROM users WHERE substr(created_at, 1, 7) >= ? GROUP BY ym, role`,
+    [oldestYm]
+  );
+  for (const row of usersByMonth) {
+    if (!monthIndex.has(row.ym)) continue;
+    const bucket = months[monthIndex.get(row.ym)];
+    if (row.role === 'admin') bucket.new_landlords = row.count;
+    else if (row.role === 'tenant') bucket.new_tenants = row.count;
+  }
+
+  const auditByMonth = await queryAll(
+    `SELECT substr(created_at, 1, 7) AS ym, COUNT(*) AS count
+       FROM audit_log WHERE substr(created_at, 1, 7) >= ? GROUP BY ym`,
+    [oldestYm]
+  );
+  for (const row of auditByMonth) {
+    if (monthIndex.has(row.ym)) months[monthIndex.get(row.ym)].audit_actions = row.count;
+  }
+
+  // Daily activity (audit actions) for the selected range.
+  const activityRows = await queryAll(
+    `SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS count
+       FROM audit_log WHERE created_at >= datetime('now', ?) GROUP BY day`,
+    [since]
+  );
+  const activityMap = new Map(activityRows.map((r) => [r.day, r.count]));
+  const activity = [];
+  for (let i = rangeDays - 1; i >= 0; i -= 1) {
+    const d = new Date(now.getTime() - i * 86400000);
+    const day = d.toISOString().slice(0, 10);
+    activity.push({ date: day, count: activityMap.get(day) || 0 });
+  }
+
+  const topActions = await queryAll(
+    `SELECT action, COUNT(*) AS count FROM audit_log
+      WHERE created_at >= datetime('now', ?)
+      GROUP BY action ORDER BY count DESC, action ASC LIMIT 8`,
+    [since]
+  );
+  const sources = await queryAll(
+    `SELECT source, COUNT(*) AS count FROM audit_log
+      WHERE created_at >= datetime('now', ?)
+      GROUP BY source ORDER BY count DESC`,
+    [since]
+  );
+
+  const topLandlordsRaw = await queryAll(
+    `SELECT u.user_id, u.created_at, u.is_active,
+            (SELECT COUNT(*) FROM flats f WHERE f.admin_user_id = u.user_id) AS flat_count,
+            (SELECT COUNT(*) FROM users t JOIN flats ft ON t.flat_id = ft.id
+              WHERE ft.admin_user_id = u.user_id AND t.role = 'tenant') AS tenant_count,
+            (SELECT COALESCE(SUM(fb.balance), 0) FROM flats fb WHERE fb.admin_user_id = u.user_id) AS total_balance
+       FROM users u WHERE u.role = 'admin'
+      ORDER BY flat_count DESC, tenant_count DESC, u.created_at ASC LIMIT 5`
+  );
+  const topLandlords = topLandlordsRaw.map((row) => ({
+    ...row,
+    total_balance: round2(row.total_balance),
+  }));
+
+  const errors = await getAppErrorCounts();
+
+  return {
+    generated_at: new Date().toISOString(),
+    days: rangeDays,
+    month: mk,
+    totals: {
+      landlords: rolesMap.admin ? rolesMap.admin.total : 0,
+      active_landlords: activeLandlordsRow ? activeLandlordsRow.count : 0,
+      tenants: rolesMap.tenant ? rolesMap.tenant.total : 0,
+      active_tenants: activeTenantsRow ? activeTenantsRow.count : 0,
+      blocked_users: roles.reduce((sum, r) => sum + r.blocked, 0),
+      flats: flatsRow ? flatsRow.count : 0,
+      extended_active: extendedRow ? extendedRow.count : 0,
+      total_debt: flatsRow ? round2(flatsRow.debt) : 0,
+      total_overpay: flatsRow ? round2(flatsRow.overpay) : 0,
+      net_balance: flatsRow ? round2(flatsRow.debt - flatsRow.overpay) : 0,
+      month_accrued: monthRow ? round2(monthRow.accrued) : 0,
+      month_paid: monthRow ? round2(monthRow.paid) : 0,
+      month_readings: monthReadingsRow ? monthReadingsRow.count : 0,
+      period_accrued: accrualRow ? round2(accrualRow.total) : 0,
+      period_accruals_count: accrualRow ? accrualRow.count : 0,
+      period_paid: paymentRow ? round2(paymentRow.total) : 0,
+      period_payments_count: paymentRow ? paymentRow.count : 0,
+      period_readings: readingsRow ? readingsRow.count : 0,
+      period_audit_actions: auditRow ? auditRow.count : 0,
+      period_new_landlords: newUsers.admin || 0,
+      period_new_tenants: newUsers.tenant || 0,
+      errors_open: errors.open,
+      errors_resolved: errors.resolved,
+      errors_24h: errors.last_24h,
+    },
+    roles,
+    monthly: months,
+    activity,
+    top_actions: topActions,
+    sources,
+    top_landlords: topLandlords,
+    errors,
+  };
+}
+
 // ---- Cleanup ----
 async function deleteUserAndData(userId) {
   const flats = await listFlatsForAdmin(userId);
@@ -1018,6 +1516,15 @@ module.exports = {
   getReadings,
   getLatestReadings,
   getAllReadingsForMonth,
+  getReadingById,
+  getAllReadingsChronological,
+  getPreviousReadingBefore,
+  getNextReadingAfter,
+  getPreviousMonthWithReading,
+  getNextMonthWithReading,
+  getTariffChangesInMonth,
+  updateReadingRow,
+  deleteReadingRow,
   upsertReadings,
   setInitialReadings,
   getTransactions,
@@ -1077,4 +1584,11 @@ module.exports = {
   listLandlordFlats,
   listTransactionsForAdminFiltered,
   getLandlordOverviewStats,
+  listAuditLog,
+  getAuditFacets,
+  listAppErrors,
+  getAppErrorCounts,
+  getAppErrorById,
+  setAppErrorResolved,
+  getAnalytics,
 };

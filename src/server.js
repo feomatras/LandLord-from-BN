@@ -9,6 +9,7 @@ const queries = require('./queries');
 const keyboards = require('./keyboards');
 const readingsLib = require('./webapp/readings');
 const { canManageFlat } = require('./auth');
+const obs = require('./observability');
 const { validateInitData } = require('./webapp/auth');
 const { getWebAppUrl } = require('./webapp/url');
 const {
@@ -123,7 +124,7 @@ function requireRole(roles, message) {
   };
 }
 
-function buildReadingsContext(state) {
+function buildReadingsContext(state, opts = {}) {
   return {
     month: state.month,
     flat: {
@@ -138,12 +139,31 @@ function buildReadingsContext(state) {
       previous: Number(state.previous_readings[key]) || 0,
     })),
     previous_readings: state.previous_readings,
+    previous_month: state.previous_month || null,
+    gap: state.gap || null,
     is_interval_month: state.is_interval_month,
     existing_reading: state.existing_reading,
     month_readings_count: state.month_readings.length,
     can_submit: state.can_submit,
     block_reason: state.block_reason,
+    can_correct_readings: !!opts.canCorrectReadings,
   };
+}
+
+function gapResponse(res, gap) {
+  return res.status(409).json({
+    error: `Показания за ${gap.month} охватывают несколько месяцев (${gap.months.join(', ')}) после показаний за ${gap.previous_month}. Выберите: начислить сразу за весь период или вводить показания по месяцам.`,
+    code: 'readings_gap',
+    gap,
+  });
+}
+
+function readingsErrorResponse(res, err) {
+  if (err instanceof readingsLib.GapError) return gapResponse(res, err.gap);
+  if (err instanceof readingsLib.InputError) {
+    return res.status(err.status || 400).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
+  }
+  throw err;
 }
 
 // Merges tariff fields from the request body with the current tariff.
@@ -297,8 +317,62 @@ function createApp(bot) {
       if (!user.is_active) {
         return res.status(403).json({ error: 'Учётная запись заблокирована.' });
       }
+      req.actorUser = user;
       req.dbUser = user;
       req.tgUser = parsed.user;
+      req.impersonation = null;
+
+      // Read-only impersonation ("Войти как арендодатель/арендатор") for super_admin support triage.
+      // The header is ignored for every other role.
+      const impersonateRaw = req.get('x-impersonate-user-id');
+      if (impersonateRaw && user.role === 'super_admin') {
+        const targetId = Number(impersonateRaw);
+        const method = String(req.method || 'GET').toUpperCase();
+        const fullPath = String(req.originalUrl || '').split('?')[0];
+        const isStop = method === 'POST' && fullPath === '/api/impersonation/stop';
+
+        if (!Number.isInteger(targetId) || targetId < 1 || targetId === user.user_id) {
+          return res.status(400).json({
+            error: 'Некорректный пользователь для просмотра.',
+            code: 'impersonation_invalid',
+          });
+        }
+        const target = await queries.getUser(targetId);
+        if (!target || !target.is_active || !['admin', 'tenant'].includes(target.role)) {
+          if (isStop) {
+            // Target disappeared while impersonating: still let the superadmin exit cleanly.
+            req.impersonation = {
+              actor_user_id: user.user_id,
+              target_user_id: targetId,
+              target_role: null,
+              target_flat_id: null,
+              invalid_target: true,
+            };
+            return next();
+          }
+          return res.status(404).json({
+            error: 'Пользователь для просмотра не найден или заблокирован.',
+            code: 'impersonation_invalid',
+          });
+        }
+
+        req.dbUser = target;
+        req.impersonation = {
+          actor_user_id: user.user_id,
+          target_user_id: target.user_id,
+          target_role: target.role,
+          target_flat_id: target.flat_id || null,
+          invalid_target: false,
+        };
+
+        // Impersonation is strictly read-only: only safe methods and the stop endpoint are allowed.
+        if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !isStop) {
+          return res.status(403).json({
+            error: 'Режим просмотра: изменения недоступны.',
+            code: 'impersonation_read_only',
+          });
+        }
+      }
       return next();
     } catch (e) {
       return next(e);
@@ -308,15 +382,132 @@ function createApp(bot) {
   // ---- Me (any authenticated role) ----
   api.get('/me', (req, res) => {
     const tg = req.tgUser || {};
+    const actor = req.actorUser || req.dbUser;
+    const impersonating = !!req.impersonation;
     res.json({
       user_id: req.dbUser.user_id,
       role: req.dbUser.role,
-      first_name: tg.first_name || '',
-      last_name: tg.last_name || '',
-      username: tg.username || '',
+      first_name: impersonating ? '' : (tg.first_name || ''),
+      last_name: impersonating ? '' : (tg.last_name || ''),
+      username: impersonating ? '' : (tg.username || ''),
       webapp_url: getWebAppUrl(),
       support_contact: config.SUPPORT_CONTACT,
+      impersonation: impersonating
+        ? {
+            active: true,
+            read_only: true,
+            actor: {
+              user_id: actor.user_id,
+              role: actor.role,
+              first_name: tg.first_name || '',
+              last_name: tg.last_name || '',
+              username: tg.username || '',
+            },
+            target: {
+              user_id: req.dbUser.user_id,
+              role: req.dbUser.role,
+              flat_id: req.dbUser.flat_id || null,
+            },
+          }
+        : { active: false },
     });
+  });
+
+  // ---- Read-only impersonation (super_admin only) ----
+  api.post('/impersonation/start', async (req, res, next) => {
+    try {
+      const actor = req.actorUser;
+      if (!actor || actor.role !== 'super_admin') {
+        return res.status(403).json({ error: 'Доступ только для суперадминистратора.' });
+      }
+      if (req.impersonation) {
+        return res.status(409).json({ error: 'Сначала завершите текущий просмотр.' });
+      }
+      const targetId = Number(req.body && req.body.user_id);
+      if (!Number.isInteger(targetId) || targetId < 1) {
+        return res.status(400).json({ error: 'Укажите пользователя для просмотра.' });
+      }
+      if (targetId === actor.user_id) {
+        return res.status(400).json({ error: 'Нельзя открыть режим просмотра под собой.' });
+      }
+      const target = await queries.getUser(targetId);
+      if (!target || !['admin', 'tenant'].includes(target.role)) {
+        return res.status(404).json({ error: 'Пользователь не найден.' });
+      }
+      if (!target.is_active) {
+        return res.status(400).json({ error: 'Пользователь заблокирован.' });
+      }
+      obs.logAudit({
+        actorId: actor.user_id,
+        actorRole: actor.role,
+        onBehalfOf: target.user_id,
+        action: 'impersonation.start',
+        entityType: 'user',
+        entityId: target.user_id,
+        flatId: target.flat_id || null,
+        summary: `Вход в режим просмотра: ${target.role === 'admin' ? 'арендодатель' : 'арендатор'} #${target.user_id}`,
+        meta: { target_role: target.role, read_only: true },
+        source: 'web',
+      });
+      return res.json({
+        impersonation: {
+          active: true,
+          read_only: true,
+          target: {
+            user_id: target.user_id,
+            role: target.role,
+            flat_id: target.flat_id || null,
+          },
+        },
+      });
+    } catch (e) { next(e); }
+  });
+
+  api.post('/impersonation/stop', async (req, res, next) => {
+    try {
+      if (req.impersonation) {
+        obs.logAudit({
+          actorId: req.actorUser.user_id,
+          actorRole: req.actorUser.role,
+          onBehalfOf: req.impersonation.target_user_id,
+          action: 'impersonation.stop',
+          entityType: 'user',
+          entityId: req.impersonation.target_user_id,
+          flatId: req.impersonation.target_flat_id || null,
+          summary: `Выход из режима просмотра (${req.impersonation.target_role || 'пользователь'} #${req.impersonation.target_user_id})`,
+          meta: { invalid_target: !!req.impersonation.invalid_target },
+          source: 'web',
+        });
+      }
+      return res.json({ ok: true });
+    } catch (e) { next(e); }
+  });
+
+  // ---- Client-side error reporter (any authenticated role) ----
+  api.post('/errors/client', (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const message = typeof body.message === 'string' ? body.message.trim().slice(0, 1000) : '';
+    if (!message) return res.status(400).json({ error: 'Сообщение об ошибке обязательно.' });
+    const stack = typeof body.stack === 'string' ? body.stack.slice(0, 4000) : '';
+    const route = typeof body.route === 'string' ? body.route.slice(0, 300) : '';
+    let context = body.context && typeof body.context === 'object' ? body.context : null;
+    try {
+      const serialized = JSON.stringify(context || null);
+      if (serialized && serialized.length > 3000) context = { truncated: serialized.slice(0, 3000) };
+    } catch (e) { context = null; }
+    obs.captureError({ message, stack }, {
+      source: 'client',
+      route,
+      method: 'CLIENT',
+      userId: req.dbUser.user_id,
+      role: req.dbUser.role,
+      context: {
+        ...(context || {}),
+        url: typeof body.url === 'string' ? body.url.slice(0, 300) : undefined,
+        user_agent: (req.get('user-agent') || '').slice(0, 300),
+      },
+    });
+    return res.json({ ok: true });
   });
 
   // ============================================================
@@ -397,6 +588,18 @@ function createApp(bot) {
         ? await queries.updateSubscription(id, endDate, maxFlats)
         : await queries.createSubscription(id, endDate, maxFlats);
 
+      obs.auditFromReq(req, {
+        action: 'subscription.update',
+        entityType: 'user',
+        entityId: id,
+        summary: `Тариф арендодателя #${id}: до ${maxFlats} кв., ${endDate === '9999-12-31' ? 'бессрочно' : `до ${endDate}`}`,
+        meta: {
+          max_flats: maxFlats,
+          end_date: endDate,
+          previous: existing ? { max_flats: existing.max_flats, end_date: existing.end_date } : null,
+        },
+      });
+
       return res.json({ subscription: subscriptionView(saved) });
     } catch (e) { next(e); }
   });
@@ -422,6 +625,14 @@ function createApp(bot) {
         return res.status(400).json({ error: 'Поле active должно быть true/false.' });
       }
       const updated = await queries.setUserActive(id, req.body.active);
+      obs.auditFromReq(req, {
+        action: req.body.active ? 'user.unblock' : 'user.block',
+        entityType: 'user',
+        entityId: id,
+        flatId: target.flat_id || null,
+        summary: `${req.body.active ? 'Разблокирован' : 'Заблокирован'} пользователь #${id} (${target.role})`,
+        meta: { role: target.role, active: req.body.active },
+      });
       return res.json({ user_id: updated.user_id, is_active: !!updated.is_active });
     } catch (e) { next(e); }
   });
@@ -440,9 +651,24 @@ function createApp(bot) {
       }
       if (target.role === 'admin') {
         await queries.deleteUserAndData(id);
+        obs.auditFromReq(req, {
+          action: 'user.delete',
+          entityType: 'user',
+          entityId: id,
+          summary: `Удалён арендодатель #${id} вместе с квартирами`,
+          meta: { role: target.role },
+        });
         return res.json({ deleted: id, role: 'admin' });
       }
       await queries.deleteUser(id);
+      obs.auditFromReq(req, {
+        action: 'user.delete',
+        entityType: 'user',
+        entityId: id,
+        flatId: target.flat_id || null,
+        summary: `Удалён пользователь #${id} (${target.role})`,
+        meta: { role: target.role },
+      });
       return res.json({ deleted: id, role: target.role });
     } catch (e) { next(e); }
   });
@@ -477,6 +703,106 @@ function createApp(bot) {
     } catch (e) { next(e); }
   });
 
+  // ---- Observability: audit journal / analytics / error monitoring ----
+  superApi.get('/audit', async (req, res, next) => {
+    try {
+      const result = await queries.listAuditLog({
+        limit: req.query.limit,
+        offset: req.query.offset,
+        action: req.query.action ? String(req.query.action) : undefined,
+        actorId: req.query.actor_id ? Number(req.query.actor_id) : undefined,
+        source: req.query.source ? String(req.query.source) : undefined,
+        search: req.query.search ? String(req.query.search) : undefined,
+        flatId: req.query.flat_id ? Number(req.query.flat_id) : undefined,
+        from: req.query.from ? String(req.query.from) : undefined,
+        to: req.query.to ? String(req.query.to) : undefined,
+      });
+      const facets = await queries.getAuditFacets();
+      return res.json({ ...result, facets });
+    } catch (e) { next(e); }
+  });
+
+  superApi.get('/analytics', async (req, res, next) => {
+    try {
+      const data = await queries.getAnalytics(req.query.days);
+      return res.json(data);
+    } catch (e) { next(e); }
+  });
+
+  superApi.get('/errors', async (req, res, next) => {
+    try {
+      const result = await queries.listAppErrors({
+        limit: req.query.limit,
+        offset: req.query.offset,
+        status: req.query.status ? String(req.query.status) : 'all',
+        source: req.query.source ? String(req.query.source) : undefined,
+        search: req.query.search ? String(req.query.search) : undefined,
+      });
+      const counts = await queries.getAppErrorCounts();
+      return res.json({ ...result, counts });
+    } catch (e) { next(e); }
+  });
+
+  superApi.patch('/errors/:id/resolved', async (req, res, next) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id < 1) {
+        return res.status(400).json({ error: 'Некорректный ID ошибки.' });
+      }
+      const existing = await queries.getAppErrorById(id);
+      if (!existing) return res.status(404).json({ error: 'Ошибка не найдена.' });
+      if (typeof (req.body && req.body.resolved) !== 'boolean') {
+        return res.status(400).json({ error: 'Поле resolved должно быть true/false.' });
+      }
+      const updated = await queries.setAppErrorResolved(id, req.body.resolved, req.actorUser.user_id);
+      obs.auditFromReq(req, {
+        action: req.body.resolved ? 'error.resolve' : 'error.reopen',
+        entityType: 'error',
+        entityId: id,
+        summary: `${req.body.resolved ? 'Ошибка отмечена решённой' : 'Ошибка возвращена в работу'}: ${existing.message}`,
+        meta: { fingerprint: existing.fingerprint, source: existing.source, occurrences: existing.occurrences },
+      });
+      const counts = await queries.getAppErrorCounts();
+      return res.json({ item: updated, counts });
+    } catch (e) { next(e); }
+  });
+
+  // Manual retention cleanup (no automatic deletion of domain data; only observability tables).
+  superApi.post('/maintenance/cleanup', async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const hasAuditDays = body.audit_days !== undefined && body.audit_days !== null && body.audit_days !== '';
+      const hasErrorDays = body.resolved_errors_days !== undefined && body.resolved_errors_days !== null && body.resolved_errors_days !== '';
+      const auditDays = hasAuditDays ? Number(body.audit_days) : null;
+      const resolvedErrorsDays = hasErrorDays ? Number(body.resolved_errors_days) : null;
+      if (auditDays !== null && (!Number.isFinite(auditDays) || auditDays < 7)) {
+        return res.status(400).json({ error: 'Срок хранения журнала — не менее 7 дней.' });
+      }
+      if (resolvedErrorsDays !== null && (!Number.isFinite(resolvedErrorsDays) || resolvedErrorsDays < 1)) {
+        return res.status(400).json({ error: 'Срок хранения решённых ошибок — не менее 1 дня.' });
+      }
+      if (auditDays === null && resolvedErrorsDays === null) {
+        return res.status(400).json({ error: 'Укажите, что очистить: audit_days и/или resolved_errors_days.' });
+      }
+      const removedAudit = auditDays !== null ? obs.cleanupAudit(auditDays) : 0;
+      const removedErrors = resolvedErrorsDays !== null
+        ? obs.cleanupAppErrors({ resolvedOnly: true, olderThanDays: resolvedErrorsDays })
+        : 0;
+      obs.auditFromReq(req, {
+        action: 'maintenance.cleanup',
+        entityType: 'maintenance',
+        summary: `Очистка observability: журнал −${removedAudit}, решённые ошибки −${removedErrors}`,
+        meta: {
+          audit_days: auditDays,
+          resolved_errors_days: resolvedErrorsDays,
+          removed_audit: removedAudit,
+          removed_errors: removedErrors,
+        },
+      });
+      return res.json({ removed_audit: removedAudit, removed_errors: removedErrors });
+    } catch (e) { next(e); }
+  });
+
   // ---- Admin invites ----
   superApi.get('/invites', async (req, res, next) => {
     try {
@@ -508,6 +834,13 @@ function createApp(bot) {
       if (!maxFlats || maxFlats <= 1) endDate = null;
 
       const token = await queries.createInviteToken('admin', null, endDate, maxFlats);
+      obs.auditFromReq(req, {
+        action: 'invite.create',
+        entityType: 'invite',
+        entityId: token.id,
+        summary: `Создано приглашение арендодателя (лимит ${maxFlats || 1} кв.${endDate ? `, до ${endDate}` : ''})`,
+        meta: { role: 'admin', max_flats: maxFlats, end_date: endDate },
+      });
       return res.status(201).json({ invite: inviteView(token) });
     } catch (e) { next(e); }
   });
@@ -519,6 +852,12 @@ function createApp(bot) {
         return res.status(400).json({ error: 'Некорректный ID приглашения.' });
       }
       await queries.revokeInviteToken(id);
+      obs.auditFromReq(req, {
+        action: 'invite.revoke',
+        entityType: 'invite',
+        entityId: id,
+        summary: `Отозвано приглашение арендодателя #${id}`,
+      });
       return res.json({ revoked: id });
     } catch (e) { next(e); }
   });
@@ -714,6 +1053,21 @@ function createApp(bot) {
       }
       await queries.setSelectedFlat(req.dbUser.user_id, flat.id);
       const fresh = await queries.getFlat(flat.id);
+      obs.auditFromReq(req, {
+        action: 'flat.create',
+        entityType: 'flat',
+        entityId: flat.id,
+        flatId: flat.id,
+        summary: `Создана квартира «${fresh.name}»`,
+        meta: {
+          initial_balance: initialBalance,
+          copy_tariff_from_flat_id: tariffSource ? tariffSource.flat.id : null,
+          tariff_configured: !!(tariffSource || tariffData),
+          rent_enabled: rentEnabled,
+          rent_amount: rentAmount,
+          initial_readings_set: !!initialReadings,
+        },
+      });
       return res.status(201).json({ flat: fresh });
     } catch (e) { next(e); }
   });
@@ -754,7 +1108,10 @@ function createApp(bot) {
         invite: inviteView(invite),
         // Landlord may always submit readings when a tariff is configured,
         // even if active tenants exist: the last submission wins.
-        readings_context: buildReadingsContext(state),
+        // Superadmin may correct readings only in own flats.
+        readings_context: buildReadingsContext(state, {
+          canCorrectReadings: req.dbUser.role !== 'super_admin' || flat.admin_user_id === req.dbUser.user_id,
+        }),
         month_accrual: monthAccrual || null,
       });
     } catch (e) { next(e); }
@@ -766,12 +1123,14 @@ function createApp(bot) {
       if (!flat) return;
       if (!(await ensureFlatWritable(req, res, flat))) return;
       const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const changed = [];
 
       if (body.name !== undefined) {
         const name = String(body.name || '').trim();
         if (!name) return res.status(400).json({ error: 'Название квартиры не может быть пустым.' });
         if (name.length > 100) return res.status(400).json({ error: 'Название квартиры не должно превышать 100 символов.' });
         await queries.updateFlatName(flat.id, name);
+        changed.push('name');
       }
 
       if (body.rent_enabled !== undefined || body.rent_amount !== undefined) {
@@ -783,9 +1142,26 @@ function createApp(bot) {
         }
         const enabled = body.rent_enabled !== undefined ? !!body.rent_enabled : true;
         await queries.setRent(flat.id, enabled, amount);
+        changed.push('rent');
       }
 
       const fresh = await queries.getFlat(flat.id);
+      if (changed.length) {
+        obs.auditFromReq(req, {
+          action: 'flat.update',
+          entityType: 'flat',
+          entityId: flat.id,
+          flatId: flat.id,
+          summary: `Изменена квартира «${fresh.name}» (${changed.map((c) => (c === 'name' ? 'название' : 'аренда')).join(', ')})`,
+          meta: {
+            changed,
+            previous_name: flat.name,
+            name: fresh.name,
+            rent_enabled: !!fresh.rent_enabled,
+            rent_amount: Number(fresh.rent_amount) || 0,
+          },
+        });
+      }
       return res.json({ flat: { ...fresh, balance: round2(fresh.balance) } });
     } catch (e) { next(e); }
   });
@@ -800,6 +1176,14 @@ function createApp(bot) {
         return res.status(400).json({ error: 'Подтверждение не совпадает. Введите название квартиры для удаления.' });
       }
       await queries.deleteFlatCascade(flat.id);
+      obs.auditFromReq(req, {
+        action: 'flat.delete',
+        entityType: 'flat',
+        entityId: flat.id,
+        flatId: flat.id,
+        summary: `Удалена квартира «${flat.name}»`,
+        meta: { name: flat.name },
+      });
       return res.json({ deleted: flat.id });
     } catch (e) { next(e); }
   });
@@ -818,6 +1202,14 @@ function createApp(bot) {
       }
       const transaction = await queries.createPayment(flat.id, monthKey(), rounded, req.dbUser.user_id);
       const balance = await queries.getBalance(flat.id);
+      obs.auditFromReq(req, {
+        action: 'payment.create',
+        entityType: 'transaction',
+        entityId: transaction.id,
+        flatId: flat.id,
+        summary: `${rounded > 0 ? 'Платёж' : 'Корректировка долга'} ${formatMoney(Math.abs(rounded))} по квартире «${flat.name}»`,
+        meta: { amount: rounded, balance, month: transaction.month },
+      });
       const tenantMsg = rounded > 0
         ? `💰 Внесён платёж на сумму ${formatMoney(rounded)}.\n${balanceStatus(balance)}`
         : `📌 Арендодатель увеличил долг на ${formatMoney(-rounded)}.\n${balanceStatus(balance)}`;
@@ -838,6 +1230,14 @@ function createApp(bot) {
       const deleted = await queries.deletePayment(id);
       if (!deleted) return res.status(404).json({ error: 'Платёж уже удалён.' });
       const balance = await queries.getBalance(flat.id);
+      obs.auditFromReq(req, {
+        action: 'payment.delete',
+        entityType: 'transaction',
+        entityId: id,
+        flatId: flat.id,
+        summary: `Удалена операция ${formatMoney(Math.abs(deleted.amount))} по квартире «${flat.name}»`,
+        meta: { amount: deleted.amount, month: deleted.month, balance },
+      });
       const d = parseDbDate(deleted.created_at);
       const date = d && !isNaN(d) ? d.toLocaleDateString('ru-RU', { timeZone: config.TIMEZONE || 'Europe/Moscow' }) : '';
       const what = Number(deleted.amount) < 0
@@ -899,6 +1299,14 @@ function createApp(bot) {
       if (built.error) return res.status(400).json({ error: built.error });
 
       const saved = await queries.createTariffRecord(flat.id, built.data, effectiveDate);
+      obs.auditFromReq(req, {
+        action: 'tariff.update',
+        entityType: 'tariff',
+        entityId: saved && saved.id,
+        flatId: flat.id,
+        summary: `Изменён тариф квартиры «${flat.name}» с ${effectiveDate}`,
+        meta: { effective_from: effectiveDate, tariff: built.data, previous: currentTariff ? queries.tariffDataFromRecord(currentTariff) : null },
+      });
       const msg = tariffChangeMessage(flat, 'all', currentTariff, built.data, effectiveDate);
       await notifyFlatTenants(bot, flat.id, msg);
       return res.status(201).json({ tariff: saved });
@@ -951,6 +1359,19 @@ function createApp(bot) {
 
       const copiedData = queries.tariffDataFromRecord(sourceTariff);
       const saved = await queries.createTariffRecord(flat.id, copiedData, effectiveDate);
+      obs.auditFromReq(req, {
+        action: 'tariff.copy',
+        entityType: 'tariff',
+        entityId: saved && saved.id,
+        flatId: flat.id,
+        summary: `Тариф скопирован в «${flat.name}» из «${sourceFlat.name}» (с ${effectiveDate})`,
+        meta: {
+          source_flat_id: sourceFlat.id,
+          source_flat_name: sourceFlat.name,
+          effective_from: effectiveDate,
+          tariff: copiedData,
+        },
+      });
       const msg = tariffChangeMessage(flat, 'all', currentTariff, copiedData, effectiveDate);
       await notifyFlatTenants(bot, flat.id, msg);
       return res.status(201).json({
@@ -971,8 +1392,43 @@ function createApp(bot) {
       const amount = parseNonNegative(rawAmount);
       if (amount === null) return res.status(400).json({ error: 'Сумма аренды должна быть неотрицательным числом.' });
       await queries.setRent(flat.id, enabled, round2(amount));
+      obs.auditFromReq(req, {
+        action: 'rent.update',
+        entityType: 'flat',
+        entityId: flat.id,
+        flatId: flat.id,
+        summary: `Аренда «${flat.name}»: ${enabled ? `${formatMoney(round2(amount))} / мес` : 'выключена'}`,
+        meta: { rent_enabled: enabled, rent_amount: round2(amount), previous: { rent_enabled: !!flat.rent_enabled, rent_amount: Number(flat.rent_amount) || 0 } },
+      });
       const fresh = await queries.getFlat(flat.id);
       return res.json({ flat: { ...fresh, balance: round2(fresh.balance) } });
+    } catch (e) { next(e); }
+  });
+
+  // ---- Submission context for an explicit month (default: current) ----
+  landlordApi.get('/flats/:id/readings/context', async (req, res, next) => {
+    try {
+      const flat = await getOwnedFlat(req, res);
+      if (!flat) return;
+      let mk;
+      try {
+        mk = req.query.month ? readingsLib.validateMonthInput(String(req.query.month)) : monthKey();
+      } catch (e) {
+        return readingsErrorResponse(res, e);
+      }
+      const state = await readingsLib.getSubmissionState(flat.id, mk);
+      if (!state) return res.status(404).json({ error: 'Квартира не найдена.' });
+      const [balance, accrual] = await Promise.all([
+        queries.getBalance(flat.id),
+        queries.getAccrualForMonth(flat.id, mk),
+      ]);
+      return res.json({
+        ...buildReadingsContext(state, {
+          canCorrectReadings: req.dbUser.role !== 'super_admin' || flat.admin_user_id === req.dbUser.user_id,
+        }),
+        balance,
+        accrual: accrual || null,
+      });
     } catch (e) { next(e); }
   });
 
@@ -989,30 +1445,76 @@ function createApp(bot) {
       if (electricity === null || water === null || gas === null) {
         return res.status(400).json({ error: 'Все значения должны быть неотрицательными числами.' });
       }
-      const saved = await queries.setInitialReadings(flat.id, electricity, water, gas);
-      return res.json({ reading: saved });
+      let result;
+      try {
+        result = await readingsLib.setInitialReadings({
+          flatId: flat.id,
+          electricity,
+          water,
+          gas,
+          submittedBy: req.dbUser.user_id,
+        });
+      } catch (e) {
+        return readingsErrorResponse(res, e);
+      }
+      const saved = result.reading;
+      obs.auditFromReq(req, {
+        action: 'readings.initial.update',
+        entityType: 'flat',
+        entityId: flat.id,
+        flatId: flat.id,
+        summary: `Начальные показания «${flat.name}»: эл. ${electricity}, вода ${water}, газ ${gas}`,
+        meta: { electricity, water, gas, recalculated: result.recalculated },
+      });
+      return res.json({ reading: saved, recalculated: result.recalculated, balance: result.balance });
     } catch (e) { next(e); }
   });
 
-  // ---- Submit / recalculate readings for the current month ----
+  // ---- Submit / recalculate readings for an explicit month (default: current) ----
   // The landlord may submit even when active tenants exist; the last submission wins.
+  // A month whose readings would cover several months requires confirm_gap (409 otherwise).
   landlordApi.post('/flats/:id/readings', async (req, res, next) => {
     try {
       const flat = await getOwnedFlat(req, res);
       if (!flat) return;
       if (!(await ensureFlatWritable(req, res, flat))) return;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const requestedMonth = body.month === undefined || body.month === null || body.month === ''
+        ? monthKey()
+        : String(body.month).trim();
+      const confirmGap = body.confirm_gap === true || body.confirm_gap === 1 || body.confirm_gap === '1' || body.confirm_gap === 'true';
       let result;
       try {
         result = await readingsLib.submitReadings({
           flatId: flat.id,
-          values: req.body || {},
+          values: body,
           submittedBy: req.dbUser.user_id,
+          mk: requestedMonth,
+          confirmGap,
         });
       } catch (e) {
-        if (e instanceof readingsLib.InputError) return res.status(400).json({ error: e.message });
-        throw e;
+        return readingsErrorResponse(res, e);
       }
 
+      obs.auditFromReq(req, {
+        action: 'readings.submit',
+        entityType: 'flat',
+        entityId: flat.id,
+        flatId: flat.id,
+        summary: `Показания за ${result.month} по «${flat.name}»: начислено ${formatMoney(result.total)}`,
+        meta: {
+          month: result.month,
+          total: result.total,
+          balance: result.balance,
+          electricity: body.electricity,
+          water: body.water,
+          gas: body.gas,
+          previous_month: result.previous_month,
+          gap_months: result.gap_months || null,
+          confirmed_gap: !!(result.gap_months && result.gap_months.length),
+          recalculated: result.recalculated,
+        },
+      });
       // Active tenants are notified that the landlord submitted/replaced the month's readings.
       const tenantMsg = `📋 Арендодатель передал показания за ${result.month}\n`
         + `Квартира: ${flat.name} (№${flat.id})\n\n`
@@ -1022,6 +1524,124 @@ function createApp(bot) {
       await notifyFlatTenants(bot, flat.id, tenantMsg);
 
       return res.status(201).json({ ok: true, ...result });
+    } catch (e) { next(e); }
+  });
+
+  // ---- Landlord reading corrections (edit values and/or move month) ----
+  // Superadmin may correct readings only in own flats (not in flats of other landlords).
+  async function resolveReadingsCorrection(req, res) {
+    const flat = await getOwnedFlat(req, res);
+    if (!flat) return null;
+    if (req.dbUser.role === 'super_admin' && flat.admin_user_id !== req.dbUser.user_id) {
+      res.status(403).json({
+        error: 'Суперадминистратор может исправлять показания только в собственных квартирах.',
+      });
+      return null;
+    }
+    if (!(await ensureFlatWritable(req, res, flat))) return null;
+    const readingId = Number(req.params.readingId);
+    if (!Number.isInteger(readingId) || readingId < 1) {
+      res.status(400).json({ error: 'Некорректный номер показания.' });
+      return null;
+    }
+    return { flat, readingId };
+  }
+
+  function correctionSummary(result) {
+    const monthsText = (result.recalculated || [])
+      .map((r) => `${r.month}: ${r.removed ? 'начисление снято' : formatMoney(r.total)}`)
+      .join('; ');
+    return monthsText ? ` Пересчитано — ${monthsText}.` : '';
+  }
+
+  landlordApi.patch('/flats/:id/readings/:readingId', async (req, res, next) => {
+    try {
+      const ctx = await resolveReadingsCorrection(req, res);
+      if (!ctx) return;
+      const { flat, readingId } = ctx;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const values = {};
+      for (const key of readingsLib.METER_KEYS) {
+        if (body[key] !== undefined) values[key] = body[key];
+      }
+      const month = body.month === undefined || body.month === null || body.month === ''
+        ? undefined
+        : String(body.month).trim();
+      let result;
+      try {
+        result = await readingsLib.updateReading({
+          flatId: flat.id,
+          readingId,
+          month,
+          values,
+          submittedBy: req.dbUser.user_id,
+        });
+      } catch (e) {
+        return readingsErrorResponse(res, e);
+      }
+
+      const action = result.moved ? 'readings.move' : 'readings.update';
+      const monthsLabel = result.moved ? `${result.from_month} → ${result.to_month}` : result.to_month;
+      obs.auditFromReq(req, {
+        action,
+        entityType: 'reading',
+        entityId: readingId,
+        flatId: flat.id,
+        summary: `${result.moved ? 'Перенесены показания' : 'Исправлены показания'} «${flat.name}» за ${monthsLabel}${correctionSummary(result)}`,
+        meta: {
+          reading_id: readingId,
+          from_month: result.from_month,
+          to_month: result.to_month,
+          moved: result.moved,
+          values: { electricity: result.reading && result.reading.electricity, water: result.reading && result.reading.water, gas: result.reading && result.reading.gas },
+          previous_month: result.previous_month,
+          next_month: result.next_month,
+          recalculated: result.recalculated,
+          balance: result.balance,
+        },
+      });
+      const tenantMsg = result.moved
+        ? `✏️ Арендодатель исправил показания\nКвартира: ${flat.name} (№${flat.id})\nПоказания перенесены: ${result.from_month} → ${result.to_month}${correctionSummary(result)}\nТекущий баланс: ${formatMoney(result.balance)}`
+        : `✏️ Арендодатель исправил показания за ${result.to_month}\nКвартира: ${flat.name} (№${flat.id})${correctionSummary(result)}\nТекущий баланс: ${formatMoney(result.balance)}`;
+      await notifyFlatTenants(bot, flat.id, tenantMsg);
+
+      return res.json({ ok: true, ...result });
+    } catch (e) { next(e); }
+  });
+
+  landlordApi.delete('/flats/:id/readings/:readingId', async (req, res, next) => {
+    try {
+      const ctx = await resolveReadingsCorrection(req, res);
+      if (!ctx) return;
+      const { flat, readingId } = ctx;
+      let result;
+      try {
+        result = await readingsLib.deleteReading({
+          flatId: flat.id,
+          readingId,
+          submittedBy: req.dbUser.user_id,
+        });
+      } catch (e) {
+        return readingsErrorResponse(res, e);
+      }
+      obs.auditFromReq(req, {
+        action: 'readings.delete',
+        entityType: 'reading',
+        entityId: readingId,
+        flatId: flat.id,
+        summary: `Удалены показания «${flat.name}» за ${result.month}${correctionSummary(result)}`,
+        meta: {
+          reading_id: readingId,
+          month: result.month,
+          next_month: result.next_month,
+          values: { electricity: result.reading && result.reading.electricity, water: result.reading && result.reading.water, gas: result.reading && result.reading.gas },
+          recalculated: result.recalculated,
+          balance: result.balance,
+        },
+      });
+      const tenantMsg = `🗑 Арендодатель удалил показания за ${result.month}\nКвартира: ${flat.name} (№${flat.id})${correctionSummary(result)}\nТекущий баланс: ${formatMoney(result.balance)}`;
+      await notifyFlatTenants(bot, flat.id, tenantMsg);
+      return res.json({ ok: true, ...result });
     } catch (e) { next(e); }
   });
 
@@ -1048,6 +1668,14 @@ function createApp(bot) {
       // Only the newest invite link for the flat stays valid.
       await queries.invalidateInviteTokens('tenant', flat.id);
       const token = await queries.createInviteToken('tenant', flat.id);
+      obs.auditFromReq(req, {
+        action: 'tenant.invite.create',
+        entityType: 'invite',
+        entityId: token.id,
+        flatId: flat.id,
+        summary: `Создано приглашение арендатора для «${flat.name}»`,
+        meta: { role: 'tenant', flat_name: flat.name },
+      });
       return res.status(201).json({ invite: inviteView(token) });
     } catch (e) { next(e); }
   });
@@ -1076,6 +1704,14 @@ function createApp(bot) {
       }
       if (!(await ensureFlatWritable(req, res, flat))) return;
       await queries.deleteUser(targetId);
+      obs.auditFromReq(req, {
+        action: 'tenant.delete',
+        entityType: 'user',
+        entityId: targetId,
+        flatId: flat.id,
+        summary: `Арендатор #${targetId} удалён из квартиры «${flat.name}»`,
+        meta: { flat_name: flat.name },
+      });
       return res.json({ deleted: targetId });
     } catch (e) { next(e); }
   });
@@ -1147,7 +1783,12 @@ function createApp(bot) {
     try {
       const flat = await getTenantFlat(req, res);
       if (!flat) return;
-      const mk = monthKey();
+      let mk;
+      try {
+        mk = req.query.month ? readingsLib.validateMonthInput(String(req.query.month)) : monthKey();
+      } catch (e) {
+        return readingsErrorResponse(res, e);
+      }
       const state = await readingsLib.getSubmissionState(flat.id, mk);
       const [balance, accrual] = await Promise.all([
         queries.getBalance(flat.id),
@@ -1172,16 +1813,23 @@ function createApp(bot) {
         return res.status(403).json({ error: 'Передача показаний недоступна — у арендодателя истёк расширенный доступ. Обратитесь к арендодателю.' });
       }
 
+      // Tenant may submit the current month or fill a missed month in order (backfill).
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const requestedMonth = body.month === undefined || body.month === null || body.month === ''
+        ? monthKey()
+        : String(body.month).trim();
+      const confirmGap = body.confirm_gap === true || body.confirm_gap === 1 || body.confirm_gap === '1' || body.confirm_gap === 'true';
       let result;
       try {
         result = await readingsLib.submitReadings({
           flatId: flat.id,
-          values: req.body || {},
+          values: body,
           submittedBy: req.dbUser.user_id,
+          mk: requestedMonth,
+          confirmGap,
         });
       } catch (e) {
-        if (e instanceof readingsLib.InputError) return res.status(400).json({ error: e.message });
-        throw e;
+        return readingsErrorResponse(res, e);
       }
 
       if (flat.admin_user_id) {
@@ -1193,6 +1841,26 @@ function createApp(bot) {
           + `Текущий баланс: ${formatMoney(result.balance)}`;
         await notifyUser(bot, flat.admin_user_id, adminMsg);
       }
+
+      obs.auditFromReq(req, {
+        action: 'readings.submit',
+        entityType: 'flat',
+        entityId: flat.id,
+        flatId: flat.id,
+        summary: `Показания за ${result.month} по «${flat.name}»: начислено ${formatMoney(result.total)}`,
+        meta: {
+          month: result.month,
+          total: result.total,
+          balance: result.balance,
+          electricity: body.electricity,
+          water: body.water,
+          gas: body.gas,
+          previous_month: result.previous_month,
+          gap_months: result.gap_months || null,
+          confirmed_gap: !!(result.gap_months && result.gap_months.length),
+          recalculated: result.recalculated,
+        },
+      });
 
       return res.status(201).json({ ok: true, ...result });
     } catch (e) { next(e); }
@@ -1263,6 +1931,21 @@ function createApp(bot) {
   app.use('/api', (req, res) => res.status(404).json({ error: 'Метод API не найден.' }));
   app.use('/api', (err, req, res, next) => { // eslint-disable-line no-unused-vars
     console.error('[API Error]', err && err.message ? err.message : err);
+    if (err && (err.type === 'entity.parse.failed' || err.status === 400)) {
+      if (!res.headersSent) res.status(400).json({ error: 'Некорректный запрос.' });
+      return;
+    }
+    obs.captureError(err, {
+      source: 'api',
+      route: String(req.originalUrl || req.url || '').split('?')[0],
+      method: req.method,
+      userId: (req.actorUser && req.actorUser.user_id) || (req.dbUser && req.dbUser.user_id) || null,
+      role: (req.actorUser && req.actorUser.role) || (req.dbUser && req.dbUser.role) || null,
+      context: {
+        impersonating: !!req.impersonation,
+        on_behalf_user_id: req.impersonation ? req.impersonation.target_user_id : null,
+      },
+    });
     if (res.headersSent) return;
     res.status(500).json({ error: 'Внутренняя ошибка сервера.' });
   });
@@ -1282,6 +1965,11 @@ function createApp(bot) {
   // ---- Error handler ----
   app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
     console.error('[Web Error]', err && err.message ? err.message : err);
+    obs.captureError(err, {
+      source: 'web',
+      route: String(req.originalUrl || req.url || '').split('?')[0],
+      method: req.method,
+    });
     if (res.headersSent) return;
     res.status(500).json({ error: 'Внутренняя ошибка сервера.' });
   });

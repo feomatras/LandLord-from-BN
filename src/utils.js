@@ -53,6 +53,49 @@ function monthKeyToDate(mk) {
   return new Date(y, m - 1, 1);
 }
 
+// Strict MM.YYYY parser used for explicit reading months/corrections.
+function parseMonthKey(mk) {
+  if (typeof mk !== 'string') return null;
+  const match = /^(0[1-9]|1[0-2])\.(\d{4})$/.exec(mk);
+  if (!match) return null;
+  const month = Number(match[1]);
+  const year = Number(match[2]);
+  return { month, year, order: year * 100 + month };
+}
+
+function monthOrder(mk) {
+  const parsed = parseMonthKey(mk);
+  return parsed ? parsed.order : null;
+}
+
+// Compare two MM.YYYY keys chronologically (negative when a < b).
+function compareMonthKeys(a, b) {
+  const pa = parseMonthKey(a);
+  const pb = parseMonthKey(b);
+  if (!pa || !pb) return 0;
+  return pa.order - pb.order;
+}
+
+function addMonths(mk, delta) {
+  const parsed = parseMonthKey(mk);
+  if (!parsed) return null;
+  const d = new Date(parsed.year, parsed.month - 1 + Number(delta || 0), 1);
+  return monthKey(d);
+}
+
+function monthRange(startMk, endMk) {
+  const start = parseMonthKey(startMk);
+  const end = parseMonthKey(endMk);
+  if (!start || !end || start.order > end.order) return [];
+  const out = [];
+  let cur = startMk;
+  while (compareMonthKeys(cur, endMk) <= 0) {
+    out.push(cur);
+    cur = addMonths(cur, 1);
+  }
+  return out;
+}
+
 // Parse DD.MM.YYYY (or DD.MM.YY) user input → ISO date string (YYYY-MM-DD)
 function parseDateInput(str) {
   if (!str) return null;
@@ -165,6 +208,11 @@ module.exports = {
   monthKey,
   prevMonthKey,
   monthKeyToDate,
+  parseMonthKey,
+  monthOrder,
+  compareMonthKeys,
+  addMonths,
+  monthRange,
   parseDateInput,
   isValidDateStr,
   isCurrentOrFutureMonth,

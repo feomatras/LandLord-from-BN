@@ -7,6 +7,7 @@ const auth = require('./src/auth');
 const keyboards = require('./src/keyboards');
 const session = require('./src/session');
 const { formatMoney } = require('./src/utils');
+const obs = require('./src/observability');
 
 const adminCmd = require('./src/commands/admin');
 const tenantCmd = require('./src/commands/tenant');
@@ -78,6 +79,11 @@ bot.start(async (ctx) => {
       if (payload === state.setup_key) {
         await queries.createUser(userId, 'super_admin');
         await queries.setSuperAdmin(userId);
+        obs.logAudit({
+          actorId: userId, actorRole: 'super_admin', action: 'user.register',
+          entityType: 'user', entityId: userId, summary: 'Назначен суперадминистратор (первый запуск)',
+          source: 'bot',
+        });
         return ctx.reply(
           '✅ Вы назначены суперадминистратором! Используйте /help для списка команд.',
           keyboards.adminMainMenu('super_admin')
@@ -92,6 +98,11 @@ bot.start(async (ctx) => {
     // New user without invite — basic plan: 1 flat, 1 tenant, never expires
     await queries.createUser(userId, 'admin');
     await queries.createFreeSubscription(userId);
+    obs.logAudit({
+      actorId: userId, actorRole: 'admin', action: 'user.register',
+      entityType: 'user', entityId: userId, summary: 'Регистрация арендодателя (базовый тариф)',
+      meta: { plan: 'basic', source: 'start' }, source: 'bot',
+    });
     let msg = `🏠 Добро пожаловать в бот для управления арендой и коммунальными платежами!\n\n`;
     msg += `Вам доступен базовый тариф: 1 квартира и 1 арендатор — бесплатно и бессрочно.\n\n`;
     msg += `Этот бот поможет вам:\n`;
@@ -152,6 +163,13 @@ async function handleInvite(ctx, tokenStr) {
     } else {
       await queries.createFreeSubscription(userId);
     }
+    obs.logAudit({
+      actorId: userId, actorRole: 'admin', action: 'user.register',
+      entityType: 'user', entityId: userId,
+      summary: `Регистрация арендодателя по приглашению #${token.id}`,
+      meta: { invite_id: token.id, max_flats: token.sub_max_flats || 1, end_date: token.sub_end_date || null, source: 'invite' },
+      source: 'bot',
+    });
     await ctx.reply(
       '✅ Вы зарегистрированы как арендодатель! Используйте /start для начала работы.',
       keyboards.adminMainMenu('admin')
@@ -171,6 +189,13 @@ async function handleInvite(ctx, tokenStr) {
   } else if (token.role === 'tenant') {
     await queries.createUser(userId, 'tenant', token.flat_id);
     await queries.markTokenUsed(token.id);
+    obs.logAudit({
+      actorId: userId, actorRole: 'tenant', action: 'user.register',
+      entityType: 'user', entityId: userId, flatId: token.flat_id || null,
+      summary: `Регистрация арендатора по приглашению #${token.id}`,
+      meta: { invite_id: token.id, flat_id: token.flat_id || null, source: 'invite' },
+      source: 'bot',
+    });
     await ctx.reply('✅ Вы зарегистрированы как арендатор! Используйте /start для начала работы.');
     const flat = await queries.getFlat(token.flat_id);
     if (flat?.admin_user_id) {
@@ -450,6 +475,24 @@ bot.action('retry_reading', async (ctx) => {
   await tenantCmd.retryReading(ctx, user, bot);
 });
 
+bot.action(/^rd_month_(\d{2}\.\d{4})$/, async (ctx) => {
+  const user = await getCtxUser(ctx);
+  if (!user) return ctx.answerCbQuery('Ошибка');
+  await tenantCmd.chooseReadingMonth(ctx, user, bot);
+});
+
+bot.action('gap_all', async (ctx) => {
+  const user = await getCtxUser(ctx);
+  if (!user) return ctx.answerCbQuery('Ошибка');
+  await tenantCmd.chooseGapAll(ctx, user, bot);
+});
+
+bot.action('gap_step', async (ctx) => {
+  const user = await getCtxUser(ctx);
+  if (!user) return ctx.answerCbQuery('Ошибка');
+  await tenantCmd.chooseGapStep(ctx, user, bot);
+});
+
 bot.action('confirm_delete_me', async (ctx) => {
   const user = await getCtxUser(ctx);
   if (!user || user.role !== 'tenant') return ctx.answerCbQuery('Ошибка');
@@ -533,6 +576,12 @@ bot.action(/confirm_delete_flat_(\d+)/, async (ctx) => {
   const flat = await queries.getFlat(flatId);
   if (!flat || flat.admin_user_id !== user.user_id) return ctx.answerCbQuery('Квартира не найдена');
   await queries.deleteFlat(flatId);
+  obs.logAudit({
+    actorId: user.user_id, actorRole: user.role, action: 'flat.delete',
+    entityType: 'flat', entityId: flatId, flatId,
+    summary: `Удалена квартира «${flat.name}» (бот)`,
+    meta: { name: flat.name }, source: 'bot',
+  });
   await ctx.answerCbQuery('Квартира удалена');
   await ctx.editMessageText(`✅ Квартира «${flat.name}» удалена вместе со всеми данными.`);
   await ctx.reply('Возвращаемся в главное меню.', keyboards.adminMainMenu(user.role));
@@ -568,6 +617,11 @@ bot.on('text', async (ctx) => {
       if (text === state.setup_key) {
         await queries.createUser(userId, 'super_admin');
         await queries.setSuperAdmin(userId);
+        obs.logAudit({
+          actorId: userId, actorRole: 'super_admin', action: 'user.register',
+          entityType: 'user', entityId: userId, summary: 'Назначен суперадминистратор (ключ настройки)',
+          source: 'bot',
+        });
         session.clearSession(userId);
         return ctx.reply(
           '✅ Вы назначены суперадминистратором! Используйте /help для списка команд.',
@@ -713,10 +767,31 @@ bot.on(['photo', 'document', 'video', 'voice', 'audio', 'sticker'], async (ctx) 
 });
 
 // ---- Error handling ----
-bot.catch((err, ctx) => {
+bot.catch(async (err, ctx) => {
   // "message is not modified" happens when a user double-taps an inline button — harmless
   if (err && /message is not modified/.test(err.message || '')) return;
   console.error('[Bot Error]', err && err.stack ? err.stack : err);
+  try {
+    const userId = ctx && ctx.from ? ctx.from.id : null;
+    let role = null;
+    if (userId) {
+      try {
+        const u = await queries.getUser(userId);
+        role = u ? u.role : null;
+      } catch (e) { /* ignore */ }
+    }
+    obs.captureError(err, {
+      source: 'bot',
+      route: ctx && ctx.updateType ? `bot:${ctx.updateType}` : 'bot',
+      method: ctx && ctx.updateType ? String(ctx.updateType).toUpperCase() : 'BOT',
+      userId,
+      role,
+      context: {
+        update_type: ctx && ctx.updateType,
+        callback_data: ctx && ctx.callbackQuery ? ctx.callbackQuery.data : undefined,
+      },
+    });
+  } catch (e) { /* monitoring must never break the bot */ }
   if (ctx && ctx.reply) {
     ctx.reply('Произошла ошибка. Попробуйте позже.').catch(() => {});
   }

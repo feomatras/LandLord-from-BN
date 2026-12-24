@@ -93,6 +93,42 @@ CREATE TABLE IF NOT EXISTS bot_state (
   setup_complete INTEGER NOT NULL DEFAULT 0
 );
 
+-- Additive observability: action journal (web / bot / scheduler).
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  actor_user_id INTEGER,
+  actor_role TEXT,
+  on_behalf_user_id INTEGER,
+  action TEXT NOT NULL,
+  entity_type TEXT,
+  entity_id TEXT,
+  flat_id INTEGER,
+  summary TEXT,
+  details TEXT,
+  source TEXT NOT NULL DEFAULT 'web'
+);
+
+-- Additive observability: aggregated application errors (one row per fingerprint).
+CREATE TABLE IF NOT EXISTS app_errors (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  fingerprint TEXT NOT NULL UNIQUE,
+  source TEXT NOT NULL DEFAULT 'unknown',
+  message TEXT NOT NULL,
+  stack TEXT,
+  route TEXT,
+  method TEXT,
+  user_id INTEGER,
+  role TEXT,
+  context TEXT,
+  first_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  occurrences INTEGER NOT NULL DEFAULT 1,
+  resolved INTEGER NOT NULL DEFAULT 0,
+  resolved_at TEXT,
+  resolved_by INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS idx_flats_admin ON flats(admin_user_id);
 CREATE INDEX IF NOT EXISTS idx_users_flat ON users(flat_id);
 CREATE INDEX IF NOT EXISTS idx_tariff_flat ON tariff_history(flat_id);
@@ -102,6 +138,13 @@ CREATE INDEX IF NOT EXISTS idx_readings_flat_month_sub ON meter_readings(flat_id
 CREATE INDEX IF NOT EXISTS idx_txn_flat_month ON transactions(flat_id, month);
 CREATE INDEX IF NOT EXISTS idx_sub_admin ON subscriptions(admin_user_id);
 CREATE INDEX IF NOT EXISTS idx_invite_token ON invite_tokens(token);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
+CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor_user_id);
+CREATE INDEX IF NOT EXISTS idx_audit_flat ON audit_log(flat_id);
+CREATE INDEX IF NOT EXISTS idx_errors_last_seen ON app_errors(last_seen);
+CREATE INDEX IF NOT EXISTS idx_errors_resolved ON app_errors(resolved);
+CREATE INDEX IF NOT EXISTS idx_errors_source ON app_errors(source);
 `;
 
 function columnExists(tableName, columnName) {

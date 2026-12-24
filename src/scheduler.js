@@ -5,33 +5,51 @@ const config = require('./config');
 const { formatMoney, formatMoneyShort, monthKey, prevMonthKey, dateStrInTz } = require('./utils');
 const keyboards = require('./keyboards');
 const { calculateFixedOnlyAccrual, buildAccrualDescription } = require('./billing');
+const obs = require('./observability');
+
+// Runs a scheduled job and reports unexpected failures to the error monitor.
+function runJob(name, fn) {
+  return async () => {
+    try {
+      await fn();
+    } catch (e) {
+      console.error(`[Scheduler] ${name} failed:`, e && e.stack ? e.stack : e);
+      obs.captureError(e, {
+        source: 'scheduler',
+        route: `scheduler:${name}`,
+        method: 'CRON',
+        context: { job: name },
+      });
+    }
+  };
+}
 
 function setupScheduler(bot) {
   // 23rd of each month at 10:00 — remind tenants to submit readings
-  cron.schedule('0 10 23 * *', async () => {
+  cron.schedule('0 10 23 * *', runJob('remind_and_auto_accrual', async () => {
     await remindTenantsToSubmit(bot);
     await autoAccrualNoReadings(bot);
-  }, { timezone: 'Europe/Moscow' });
+  }), { timezone: 'Europe/Moscow' });
 
   // 24th at 10:00 — second reminder
-  cron.schedule('0 10 24 * *', async () => {
+  cron.schedule('0 10 24 * *', runJob('remind_tenants', async () => {
     await remindTenantsToSubmit(bot);
-  }, { timezone: 'Europe/Moscow' });
+  }), { timezone: 'Europe/Moscow' });
 
   // 26th at 10:00 — notify landlords about unsubmitted readings
-  cron.schedule('0 10 26 * *', async () => {
+  cron.schedule('0 10 26 * *', runJob('notify_landlords_missing_readings', async () => {
     await notifyLandlordsAboutMissingReadings(bot);
-  }, { timezone: 'Europe/Moscow' });
+  }), { timezone: 'Europe/Moscow' });
 
   // 8th at 10:00 — payment reminders
-  cron.schedule('0 10 8 * *', async () => {
+  cron.schedule('0 10 8 * *', runJob('remind_payment', async () => {
     await remindAboutPayment(bot);
-  }, { timezone: 'Europe/Moscow' });
+  }), { timezone: 'Europe/Moscow' });
 
   // Daily check for expired subscriptions data deletion
-  cron.schedule('0 3 * * *', async () => {
+  cron.schedule('0 3 * * *', runJob('cleanup_expired_subscriptions', async () => {
     await cleanupExpiredSubscriptions(bot);
-  }, { timezone: 'Europe/Moscow' });
+  }), { timezone: 'Europe/Moscow' });
 
   console.log('[Scheduler] Cron jobs initialized');
 }
@@ -86,8 +104,19 @@ async function autoAccrualNoReadings(bot) {
       rent_amount: flat.rent_amount,
     };
 
-    await queries.createAccrual(flat.id, mk, total, description, tariffsSnapshot, null);
+    const accrual = await queries.createAccrual(flat.id, mk, total, description, tariffsSnapshot, null);
     console.log(`[Scheduler] Auto-accrual for flat ${flat.id} (${mk}): ${total}`);
+    obs.logAudit({
+      actorId: null,
+      actorRole: 'system',
+      action: 'accrual.auto',
+      entityType: 'transaction',
+      entityId: accrual && accrual.id ? accrual.id : null,
+      flatId: flat.id,
+      summary: `Автоначисление за ${mk} по «${flat.name}»: ${formatMoney(total)} (нет показаний)`,
+      meta: { month: mk, total, flat_name: flat.name },
+      source: 'scheduler',
+    });
 
     // Notify landlord
     if (flat.admin_user_id) {

@@ -19,7 +19,7 @@ function adminMainMenu(role = 'admin') {
   if (webRow) rows.push(webRow);
   rows.push(['💰 Платёж', '📥 Показания']);
   rows.push(['💳 Баланс', isSuperAdmin ? '🔗 Пригласить арендодателя' : '🔗 Пригласить арендатора']);
-  rows.push(['☰ Главное меню']);
+  rows.push(['🆘 Поддержка', '☰ Главное меню']);
   return Markup.keyboard(rows).resize();
 }
 
@@ -38,7 +38,7 @@ function tenantMainMenu() {
   const webRow = webAppButtonRow();
   if (webRow) rows.push(webRow);
   rows.push(['📥 Передать показания', '💳 Баланс']);
-  rows.push(['☰ Главное меню']);
+  rows.push(['🆘 Поддержка', '☰ Главное меню']);
   return Markup.keyboard(rows).resize();
 }
 
@@ -93,6 +93,23 @@ function deleteConfirmKeyboard(flatId) {
   ]);
 }
 
+// Month picker for landlord reading submission (last 12 months, current first).
+function readingMonthsKeyboard(months) {
+  const rows = [];
+  for (let i = 0; i < months.length; i += 3) {
+    rows.push(months.slice(i, i + 3).map((mk) => Markup.button.callback(mk, `rd_month_${mk}`)));
+  }
+  return Markup.inlineKeyboard(rows);
+}
+
+// Explicit gap choice: accrue everything at once or fill months one by one.
+function readingsGapKeyboard(gap) {
+  return Markup.inlineKeyboard([
+    [Markup.button.callback(`Сразу всё за ${gap.month}`, 'gap_all')],
+    [Markup.button.callback(`Поэтапно с ${gap.from_month}`, 'gap_step')],
+  ]);
+}
+
 function deleteMeConfirmKeyboard() {
   return Markup.inlineKeyboard([
     [
@@ -119,6 +136,8 @@ module.exports = {
   tenantMainMenu,
   panelKeyboard,
   confirmKeyboard,
+  readingMonthsKeyboard,
+  readingsGapKeyboard,
   payKeyboard,
   deleteConfirmKeyboard,
   deleteMeConfirmKeyboard,

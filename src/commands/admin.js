@@ -21,6 +21,7 @@ const keyboards = require('../keyboards');
 const session = require('../session');
 const config = require('../config');
 const { canManageFlat } = require('../auth');
+const obs = require('../observability');
 
 const LOCKED_FLAT_MESSAGE = 'Эта квартира доступна только для просмотра: срок расширенного доступа истёк. Продлите доступ через /support в боте.';
 
@@ -115,7 +116,7 @@ async function adminHelp(ctx) {
 
 📱 Приложение:
 • /panel или кнопка «📱 Открыть приложение» — квартиры, платежи, тарифы, показания, арендаторы и приглашения в одном окне
-• В меню остались только основные кнопки: «💰 Платёж», «📥 Показания», «💳 Баланс», «🔗 Пригласить арендатора». История — /history, квартиры — /flats, тарифы — /tariffs, поддержка — /support
+• В меню остались только основные кнопки: «💰 Платёж», «📥 Показания», «💳 Баланс», «🔗 Пригласить арендатора», «🆘 Поддержка». История — /history, квартиры — /flats, тарифы — /tariffs, поддержка — /support
 
 📌 Подписка:
 • /subscribe — информация о подписке
@@ -398,6 +399,23 @@ async function createFlatFinal(ctx, user, sess, withTariffs, tariffSource = null
 
   await queries.setSelectedFlat(user.user_id, flat.id);
   session.clearSession(user.user_id);
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'flat.create',
+    entityType: 'flat',
+    entityId: flat.id,
+    flatId: flat.id,
+    summary: `Создана квартира «${sess.flatName}» (бот)`,
+    meta: {
+      initial_balance: sess.initialBalance || 0,
+      tariff_source: tariffSource ? tariffSource.flatId : null,
+      copied_from: copiedFromName,
+      with_tariffs: !!(withTariffs && sess.tariffData),
+      has_initial_readings: !!sess.initialReadings,
+    },
+    source: 'bot',
+  });
   let reply = `✅ Квартира «${sess.flatName}» создана (№${flat.id}). Она выбрана как активная.`;
   if (copiedFromName) reply += `\nТарифы перенесены из квартиры «${copiedFromName}».`;
   await ctx.reply(reply, keyboards.adminMainMenu(user.role));
@@ -586,6 +604,17 @@ async function inviteTenant(ctx, user) {
   // Only the newest invite link should stay valid.
   await queries.invalidateInviteTokens('tenant', flatId);
   const token = await queries.createInviteToken('tenant', flatId);
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'tenant.invite.create',
+    entityType: 'invite',
+    entityId: token.id,
+    flatId,
+    summary: `Создано приглашение арендатора для «${flat.name}» (бот)`,
+    meta: { flat_name: flat.name },
+    source: 'bot',
+  });
   const link = `https://t.me/${config.BOT_USERNAME}?start=${token.token}`;
   let msg = `🔗 Ссылка-приглашение для арендатора:\n${link}\n\n`;
   msg += `Срок действия ссылки: 7 дней.\n`;
@@ -609,6 +638,16 @@ async function removeUser(ctx, user) {
       }
     }
     await queries.deleteUser(targetId);
+    obs.logAudit({
+      actorId: user.user_id,
+      actorRole: user.role,
+      action: 'tenant.delete',
+      entityType: 'user',
+      entityId: targetId,
+      flatId: targetUser.flat_id || null,
+      summary: `Арендатор #${targetId} удалён (бот)`,
+      source: 'bot',
+    });
     await ctx.reply(`✅ Арендатор ${targetId} удалён из базы данных. Показания и транзакции сохранены в истории квартиры.`);
   } else {
     await ctx.reply('Можно удалять только арендаторов.');
@@ -673,6 +712,17 @@ async function toggleRent(ctx, user) {
   if (await isFlatLocked(user, flatId)) return ctx.reply(LOCKED_FLAT_MESSAGE);
   const newState = !flat.rent_enabled;
   await queries.setRent(flatId, newState, flat.rent_amount);
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'rent.update',
+    entityType: 'flat',
+    entityId: flatId,
+    flatId,
+    summary: `Аренда «${flat.name}»: ${newState ? 'включена' : 'выключена'} (бот)`,
+    meta: { rent_enabled: newState, rent_amount: Number(flat.rent_amount) || 0 },
+    source: 'bot',
+  });
   await ctx.reply(`Учёт аренды ${newState ? 'включён' : 'выключен'} для квартиры «${flat.name}».${newState ? ' Установите сумму: /set_rent <сумма>' : ''}`);
 }
 
@@ -686,6 +736,17 @@ async function setRent(ctx, user) {
   const amount = parseNumber(ctx.message.text.replace(/^\/set_rent\s*/i, '').trim());
   if (amount === null || amount < 0) return ctx.reply('Укажите корректную сумму: /set_rent <сумма>');
   await queries.setRent(flatId, true, round2(amount));
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'rent.update',
+    entityType: 'flat',
+    entityId: flatId,
+    flatId,
+    summary: `Аренда «${flat.name}»: ${formatMoneyShort(round2(amount))} руб./мес (бот)`,
+    meta: { rent_enabled: true, rent_amount: round2(amount) },
+    source: 'bot',
+  });
   await ctx.reply(`Сумма аренды установлена: ${formatMoneyShort(amount)} руб./мес.`);
 }
 
@@ -722,6 +783,17 @@ async function setInitialReadings(ctx, user) {
     return ctx.reply('Все значения должны быть положительными числами.');
   }
   await queries.setInitialReadings(flatId, elec, water, gas);
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'readings.initial.update',
+    entityType: 'flat',
+    entityId: flatId,
+    flatId,
+    summary: `Начальные показания «${flat.name}» (бот)`,
+    meta: { electricity: elec, water, gas },
+    source: 'bot',
+  });
   await ctx.reply(`✅ Начальные показания установлены:\nЭлектричество: ${elec}\nВода: ${water}\nГаз: ${gas}`);
 }
 
@@ -777,8 +849,19 @@ async function confirmPayment(ctx, user) {
   }
   const amount = sess.amount;
   session.clearSession(user.user_id);
-  await queries.createPayment(sess.flatId, monthKey(), amount, user.user_id);
+  const txn = await queries.createPayment(sess.flatId, monthKey(), amount, user.user_id);
   const balance = await queries.getBalance(sess.flatId);
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'payment.create',
+    entityType: 'transaction',
+    entityId: txn && txn.id,
+    flatId: sess.flatId,
+    summary: `${amount > 0 ? 'Платёж' : 'Корректировка долга'} ${formatMoney(Math.abs(amount))} по «${flat.name}» (бот)`,
+    meta: { amount, balance },
+    source: 'bot',
+  });
   await ctx.answerCbQuery('Сохранено');
   const what = amount > 0 ? `Платёж ${formatMoney(amount)} внесён` : `Долг увеличен на ${formatMoney(-amount)}`;
   await ctx.editMessageText(`✅ ${what}.\n🏠 ${flat.name}\n${balanceStatus(balance)}`);
@@ -836,6 +919,17 @@ async function deletePaymentConfirmed(ctx, user, txId) {
   }
   const deleted = await queries.deletePayment(txId);
   if (!deleted) return ctx.answerCbQuery('Платёж уже удалён');
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'payment.delete',
+    entityType: 'transaction',
+    entityId: txId,
+    flatId: flat.id,
+    summary: `Удалена операция ${formatMoney(Math.abs(deleted.amount))} по «${flat.name}» (бот)`,
+    meta: { amount: deleted.amount, month: deleted.month },
+    source: 'bot',
+  });
   await ctx.answerCbQuery('Удалено');
   const balance = await queries.getBalance(flat.id);
   const d = parseDbDate(deleted.created_at);
@@ -999,7 +1093,18 @@ async function handleTariffDate(ctx, user, bot) {
     ...sess.tariffData,
   };
 
-  await queries.createTariffRecord(sess.flatId, merged, effectiveDate);
+  const savedTariff = await queries.createTariffRecord(sess.flatId, merged, effectiveDate);
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'tariff.update',
+    entityType: 'tariff',
+    entityId: savedTariff && savedTariff.id,
+    flatId: sess.flatId,
+    summary: `Изменён тариф (${sess.tariffType || 'all'}) квартиры «${flat.name}» с ${effectiveDate} (бот)`,
+    meta: { effective_from: effectiveDate, tariff_type: sess.tariffType, tariff: merged },
+    source: 'bot',
+  });
   session.clearSession(user.user_id);
   await ctx.reply(`✅ Тариф обновлён с ${formatDate(effectiveDate)}.`, keyboards.adminMainMenu(user.role));
 
@@ -1089,7 +1194,18 @@ async function handleTariffCopyInput(ctx, user, bot) {
       );
     }
     const copiedData = queries.tariffDataFromRecord(sourceTariff);
-    await queries.createTariffRecord(sess.flatId, copiedData, effectiveDate);
+    const copiedRecord = await queries.createTariffRecord(sess.flatId, copiedData, effectiveDate);
+    obs.logAudit({
+      actorId: user.user_id,
+      actorRole: user.role,
+      action: 'tariff.copy',
+      entityType: 'tariff',
+      entityId: copiedRecord && copiedRecord.id,
+      flatId: sess.flatId,
+      summary: `Тариф скопирован в «${flat.name}» из «${sess.sourceName}» (бот)`,
+      meta: { source_flat_id: sess.sourceId, source_flat_name: sess.sourceName, effective_from: effectiveDate },
+      source: 'bot',
+    });
     session.clearSession(user.user_id);
     await ctx.reply(
       `✅ Тарифы перенесены из квартиры «${sess.sourceName}» с ${formatDate(effectiveDate)}.\n` +

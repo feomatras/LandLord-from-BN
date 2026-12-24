@@ -4,6 +4,8 @@ const {
   formatMoney,
   formatMoneyShort,
   monthKey,
+  addMonths,
+  compareMonthKeys,
   isValidPositiveNumber,
   parseNumber,
   normalizeNumber,
@@ -18,6 +20,8 @@ const {
 const keyboards = require('../keyboards');
 const session = require('../session');
 const { canManageFlat } = require('../auth');
+const obs = require('../observability');
+const readingsLib = require('../webapp/readings');
 
 async function tenantStart(ctx, user) {
   const flat = await queries.getFlat(user.flat_id);
@@ -28,7 +32,7 @@ async function tenantStart(ctx, user) {
   msg += `/balance — показать баланс и историю\n`;
   msg += `/stats — показать статистику по квартире\n`;
   msg += `/panel или кнопка «📱 Открыть приложение» — открыть приложение (удобно с телефона)\n`;
-  msg += `В меню: «📥 Передать показания», «💳 Баланс». Статистика — /stats, поддержка — /support`;
+  msg += `В меню: «📥 Передать показания», «💳 Баланс», «🆘 Поддержка». Статистика — /stats, поддержка — /support`;
   msg += `/cancel — отменить текущее действие\n`;
   msg += `/help — инструкция`;
   await ctx.reply(msg, keyboards.tenantMainMenu());
@@ -105,76 +109,147 @@ async function submitReadings(ctx, user, bot) {
     return ctx.reply('Передача показаний недоступна — у арендодателя истёк расширенный доступ. Обратитесь к арендодателю.');
   }
 
-  const tariff = await queries.getCurrentTariff(flatId);
-  if (!tariff) return ctx.reply('Тарифы не настроены. Обратитесь к арендодателю.');
-
-  const mk = monthKey();
-  const existing = await queries.getReadings(flatId, mk);
-  if (existing) {
-    const now = new Date();
-    const [m, y] = mk.split('.').map(Number);
-    if (now.getMonth() !== m - 1 || now.getFullYear() !== y) {
-      return ctx.reply('Срок сдачи показаний за этот месяц истёк. Обратитесь к арендодателю.');
-    }
+  if (isLandlord) {
+    const cur = monthKey();
+    const months = [];
+    for (let i = 0; i < 12; i++) months.push(addMonths(cur, -i));
+    const msg = `📊 Передача показаний\n🏠 ${flat.name}\n\nВыберите месяц, за который вносите показания.\nОбычно это текущий месяц — ${cur}.`;
+    return ctx.reply(msg, keyboards.readingMonthsKeyboard(months));
   }
 
-  // Determine which meters to ask for (tariff > 0)
-  const meters = [];
-  if ((Number(tariff.electricity_tariff1) || 0) > 0 || (Number(tariff.electricity_tariff2) || 0) > 0 || (Number(tariff.electricity_tariff3) || 0) > 0) {
-    meters.push('electricity');
-  }
-  if ((Number(tariff.water) || 0) > 0) meters.push('water');
-  if ((Number(tariff.gas) || 0) > 0) meters.push('gas');
+  return startReadingFlow(ctx, user, bot, { flat, mk: monthKey(), isLandlord: false });
+}
 
+function readingsGapMessage(gap) {
+  return `⚠️ Показания за ${gap.month} охватывают несколько месяцев\n\n`
+    + `Последние сохранённые показания — за ${gap.previous_month}.\n`
+    + `Пропущены месяцы: ${gap.months.join(', ')}.\n\n`
+    + `Выберите способ внесения:\n`
+    + `• «Сразу всё за ${gap.month}» — ввести текущее показание и начислить за весь период по тарифам месяцев.\n`
+    + `• «Поэтапно с ${gap.from_month}» — заполнить пропущенные месяцы по порядку (${gap.months.join(' → ')}).`;
+}
+
+async function startReadingFlow(ctx, user, bot, { flat, mk, isLandlord, targetMonth = null, confirmGap = false }) {
+  let requestedMonth;
+  try {
+    requestedMonth = readingsLib.validateMonthInput(mk);
+  } catch (e) {
+    return ctx.reply(e instanceof Error ? e.message : 'Некорректный месяц.');
+  }
+
+  let tariff = await queries.getTariffForMonth(flat.id, requestedMonth);
+  if (!tariff && requestedMonth === monthKey()) tariff = await queries.getCurrentTariff(flat.id);
+  if (!tariff) return ctx.reply(`Тарифы на ${requestedMonth} не настроены. Обратитесь к арендодателю.`);
+
+  const meters = await readingsLib.requiredMetersForMonth(flat.id, requestedMonth, tariff);
   if (meters.length === 0) {
     return ctx.reply('Все тарифы равны 0. Показания не требуются.');
   }
 
-  const prevReadings = await getPreviousReadings(flatId, mk);
+  const prevRow = await queries.getPreviousReadingBefore(flat.id, requestedMonth);
+  const prevReadings = {
+    electricity: prevRow ? Number(prevRow.electricity) || 0 : 0,
+    water: prevRow ? Number(prevRow.water) || 0 : 0,
+    gas: prevRow ? Number(prevRow.gas) || 0 : 0,
+  };
+  const nextRow = await queries.getNextReadingAfter(flat.id, requestedMonth);
+  const nextReadings = nextRow ? {
+    electricity: Number(nextRow.electricity) || 0,
+    water: Number(nextRow.water) || 0,
+    gas: Number(nextRow.gas) || 0,
+  } : null;
 
-  // Check if this is an interval month
-  const isInterval = await queries.isIntervalMonth(flatId, mk);
+  const existingRows = await queries.getAllReadingsForMonth(flat.id, requestedMonth);
+  const isInterval = (await queries.isIntervalMonth(flat.id, requestedMonth)) || existingRows.length > 1;
+  if (isInterval && existingRows.length) {
+    // Interval month appends readings: lower bound is also the latest reading of the month.
+    const last = existingRows[existingRows.length - 1];
+    for (const key of ['electricity', 'water', 'gas']) {
+      prevReadings[key] = Math.max(prevReadings[key], Number(last[key]) || 0);
+    }
+  }
+
+  const gap = existingRows.length === 0
+    ? await readingsLib.getGapInfo(flat.id, requestedMonth, prevRow)
+    : null;
+  const needsChoice = !!(gap && !confirmGap);
 
   session.setSession(user.user_id, {
     flow: 'meter_readings',
-    flatId,
+    step: needsChoice ? 'gap' : 'input',
+    flatId: flat.id,
+    flatName: flat.name,
+    mk: requestedMonth,
+    isLandlord,
     meters,
     currentIndex: 0,
     readings: {},
     prevReadings,
-    mk,
+    nextReadings,
+    nextMonth: nextRow ? nextRow.month : null,
+    previousMonth: prevRow ? prevRow.month : null,
     isInterval,
-    isLandlord,
+    gap,
+    targetMonth: targetMonth || requestedMonth,
   });
 
-  await askForReading(ctx, user, bot);
+  if (needsChoice) {
+    return ctx.reply(readingsGapMessage(gap), keyboards.readingsGapKeyboard(gap));
+  }
+  return askForReading(ctx, user, bot);
 }
 
-async function getPreviousReadings(flatId, currentMonthKey) {
-  const [m, y] = currentMonthKey.split('.').map(Number);
-  const prevDate = new Date(y, m - 2, 1);
-  const prevMk = `${String(prevDate.getMonth() + 1).padStart(2, '0')}.${prevDate.getFullYear()}`;
-  const prevReading = await queries.getReadings(flatId, prevMk);
-  if (prevReading) {
-    return {
-      electricity: Number(prevReading.electricity) || 0,
-      water: Number(prevReading.water) || 0,
-      gas: Number(prevReading.gas) || 0,
-    };
+// Callback: landlord picked the month to enter readings for.
+async function chooseReadingMonth(ctx, user, bot) {
+  const isLandlord = user.role === 'admin' || user.role === 'super_admin';
+  if (!isLandlord) return ctx.answerCbQuery('Нет доступа');
+  const flatId = user.selected_flat_id;
+  const flat = flatId ? await queries.getFlat(flatId) : null;
+  if (!flat || !canManageFlat(user, flat)) return ctx.answerCbQuery('Квартира не найдена');
+  if (user.role !== 'super_admin' && await queries.isFlatLockedForAdmin(user.user_id, flat.id)) {
+    return ctx.answerCbQuery('Квартира только для просмотра', { show_alert: true });
   }
-  const latest = await queries.getLatestReadings(flatId);
-  if (latest) {
-    return {
-      electricity: Number(latest.electricity) || 0,
-      water: Number(latest.water) || 0,
-      gas: Number(latest.gas) || 0,
-    };
+  const mk = ctx.match && ctx.match[1];
+  await ctx.answerCbQuery(`Месяц ${mk}`);
+  try { await ctx.editMessageReplyMarkup(undefined); } catch (e) { /* message may be old */ }
+  return startReadingFlow(ctx, user, bot, { flat, mk, isLandlord: true });
+}
+
+// Callback: gap choice — accrue everything at once for the selected month.
+async function chooseGapAll(ctx, user, bot) {
+  const sess = session.getSession(user.user_id);
+  if (!sess || sess.flow !== 'meter_readings' || !sess.gap) {
+    return ctx.answerCbQuery('Выбор уже неактуален');
   }
-  return { electricity: 0, water: 0, gas: 0 };
+  await ctx.answerCbQuery(`Сразу всё за ${sess.mk}`);
+  session.updateSession(user.user_id, { step: 'input', gap: null, gapConfirmed: true });
+  try { await ctx.editMessageReplyMarkup(undefined); } catch (e) { /* ignore */ }
+  return askForReading(ctx, user, bot);
+}
+
+// Callback: gap choice — fill missed months in order starting from the earliest missing month.
+async function chooseGapStep(ctx, user, bot) {
+  const sess = session.getSession(user.user_id);
+  if (!sess || sess.flow !== 'meter_readings' || !sess.gap) {
+    return ctx.answerCbQuery('Выбор уже неактуален');
+  }
+  const gap = sess.gap;
+  const flat = await queries.getFlat(sess.flatId);
+  if (!flat) return ctx.answerCbQuery('Квартира не найдена');
+  await ctx.answerCbQuery(`Поэтапно с ${gap.from_month}`);
+  try { await ctx.editMessageReplyMarkup(undefined); } catch (e) { /* ignore */ }
+  await ctx.reply(`📆 Заполняем по порядку, начиная с ${gap.from_month}.`);
+  return startReadingFlow(ctx, user, bot, {
+    flat,
+    mk: gap.from_month,
+    isLandlord: !!sess.isLandlord,
+    targetMonth: sess.targetMonth || sess.mk,
+  });
 }
 
 async function askForReading(ctx, user, bot) {
   const sess = session.getSession(user.user_id);
+  if (!sess) return;
   if (sess.currentIndex >= sess.meters.length) {
     await finalizeReadings(ctx, user, bot);
     return;
@@ -193,16 +268,23 @@ async function askForReading(ctx, user, bot) {
   };
 
   const prev = sess.prevReadings[meter] || 0;
-  let msg = `📊 Передача показаний (${sess.currentIndex + 1}/${sess.meters.length})\n\n`;
+  let msg = `📊 Передача показаний за ${sess.mk} (${sess.currentIndex + 1}/${sess.meters.length})\n\n`;
   msg += `${meterNames[meter]} (тариф > 0)\n`;
-  msg += `Предыдущее показание: ${prev} ${units[meter]}\n\n`;
-  msg += `Введите текущее показание:`;
+  msg += `Предыдущее показание: ${prev} ${units[meter]}\n`;
+  if (sess.nextReadings && sess.nextMonth) {
+    msg += `Следующее показание (за ${sess.nextMonth}): ${sess.nextReadings[meter]} ${units[meter]}\n`;
+  }
+  msg += `\nВведите текущее показание:`;
   await ctx.reply(msg, keyboards.cancelKeyboard());
 }
 
 // Handle meter reading text input
 async function handleReadingInput(ctx, user) {
   const sess = session.getSession(user.user_id);
+  if (!sess || sess.flow !== 'meter_readings') return;
+  if (sess.step === 'gap') {
+    return ctx.reply('Сначала выберите способ внесения кнопками под сообщением: «Сразу всё» или «Поэтапно».');
+  }
   const text = ctx.message.text.trim().replace(',', '.');
 
   if (!isValidPositiveNumber(text)) {
@@ -218,9 +300,14 @@ async function handleReadingInput(ctx, user) {
       `❌ Показание (${value}) меньше предыдущего (${prev}). Введите корректное значение:`
     );
   }
+  if (sess.nextReadings && sess.nextMonth && value > sess.nextReadings[meter]) {
+    return ctx.reply(
+      `❌ Показание (${value}) больше показания за ${sess.nextMonth} (${sess.nextReadings[meter]}). Введите корректное значение:`
+    );
+  }
 
   const consumption = value - prev;
-  const tariff = await queries.getCurrentTariff(sess.flatId);
+  const tariff = await queries.getTariffForMonth(sess.flatId, sess.mk);
   let amount = 0;
   if (meter === 'electricity') {
     const { calculateElectricity } = require('../billing');
@@ -237,7 +324,7 @@ async function handleReadingInput(ctx, user) {
     pendingReading: { meter, value, prev, consumption, amount },
   });
 
-  let msg = `Вы ввели показания: ${value}\n`;
+  let msg = `Вы ввели показания за ${sess.mk}: ${value}\n`;
   msg += `Прошлые показания: ${prev}\n`;
   msg += `Расход: ${consumption} ${units[meter]}\n`;
   msg += `Сумма: ${formatMoney(amount)}`;
@@ -268,105 +355,111 @@ async function retryReading(ctx, user, bot) {
   await askForReading(ctx, user, bot);
 }
 
-// Finalize: save readings and create accrual
+function recalculatedSummary(recalculated, excludeMonth) {
+  const extra = (recalculated || []).filter((r) => r.month !== excludeMonth);
+  if (!extra.length) return '';
+  return '\n\nТакже пересчитано:\n' + extra
+    .map((r) => `• ${r.month}: ${r.removed ? 'начисление снято' : `начислено ${formatMoney(r.total)}`}`)
+    .join('\n');
+}
+
+// After a backfill step, moves to the next missing month or finishes.
+async function continueBackfillFlow(ctx, user, bot, sess, savedMonth) {
+  const target = sess.targetMonth;
+  if (!target || compareMonthKeys(savedMonth, target) >= 0) return false;
+  const flat = await queries.getFlat(sess.flatId);
+  if (!flat) return false;
+
+  const targetRows = await queries.getAllReadingsForMonth(flat.id, target);
+  const prevRow = await queries.getPreviousReadingBefore(flat.id, target);
+  const expectedPrev = addMonths(target, -1);
+  const targetHasGap = !prevRow || compareMonthKeys(prevRow.month, expectedPrev) < 0;
+
+  if (targetRows.length > 0 && !targetHasGap) return false; // target is filled
+  let nextMk = target;
+  if (targetHasGap) {
+    const earliest = addMonths(prevRow ? prevRow.month : savedMonth, 1);
+    nextMk = compareMonthKeys(earliest, target) < 0 ? earliest : target;
+    if (compareMonthKeys(nextMk, savedMonth) <= 0) {
+      nextMk = addMonths(savedMonth, 1);
+      if (compareMonthKeys(nextMk, target) > 0) return false;
+    }
+  }
+  if (targetRows.length > 0 && compareMonthKeys(nextMk, target) === 0) return false;
+  await startReadingFlow(ctx, user, bot, {
+    flat,
+    mk: nextMk,
+    isLandlord: !!sess.isLandlord,
+    targetMonth: target,
+  });
+  return true;
+}
+
+// Finalize: save readings and recalculate accrual(s) via the shared readings service.
 async function finalizeReadings(ctx, user, bot) {
   const sess = session.getSession(user.user_id);
+  if (!sess) return;
   const flat = await queries.getFlat(sess.flatId);
+  if (!flat) {
+    session.clearSession(user.user_id);
+    return ctx.reply('Квартира не найдена.');
+  }
 
   const readings = {
     electricity: sess.readings.electricity ?? null,
     water: sess.readings.water ?? null,
     gas: sess.readings.gas ?? null,
   };
-  const prevReadings = sess.prevReadings;
   const mk = sess.mk;
 
-  // Save readings (interval-aware). The last submission wins and remembers its author.
-  await queries.upsertReadings(sess.flatId, mk, readings, prevReadings, sess.isInterval, user.user_id);
-
-  // Delete old accrual if exists (recalculation)
-  await queries.deleteAccrual(sess.flatId, mk);
-
-  let breakdown, total;
-
-  if (sess.isInterval) {
-    // Interval month: use interval calculation
-    const allReadings = await queries.getAllReadingsForMonth(sess.flatId, mk);
-
-    const getTariffForDate = (dateStr) => {
-      if (!dateStr) {
-        // Use tariff for 1st of month
-        return queries.getTariffForMonth(sess.flatId, mk);
-      }
-      const isoDate = typeof dateStr === 'string' && dateStr.includes('T')
-        ? dateStr.split('T')[0]
-        : dateStr;
-      return queries.getCurrentTariff(sess.flatId, isoDate);
-    };
-
-    // For interval calc we need synchronous tariff lookups, but our queries are async.
-    // Pre-fetch tariffs for all reading dates.
-    const tariffCache = {};
-    for (const r of allReadings) {
-      const isoDate = r.submitted_at ? r.submitted_at.split('T')[0] : null;
-      if (isoDate && !tariffCache[isoDate]) {
-        tariffCache[isoDate] = await queries.getCurrentTariff(sess.flatId, isoDate);
-      }
-    }
-    // Also cache 1st-of-month tariff
-    const firstOfMonthTariff = await queries.getTariffForMonth(sess.flatId, mk);
-    tariffCache['__first__'] = firstOfMonthTariff;
-
-    const syncGetTariff = (dateStr) => {
-      if (!dateStr) return tariffCache['__first__'];
-      const isoDate = dateStr.split('T')[0];
-      return tariffCache[isoDate] || firstOfMonthTariff;
-    };
-
-    const result = calculateIntervalAccrual(allReadings, prevReadings, syncGetTariff, flat);
-    breakdown = result.breakdown;
-    total = result.total;
-  } else {
-    // Normal month: single tariff
-    const tariff = await queries.getTariffForMonth(sess.flatId, mk);
-    if (!tariff) {
-      session.clearSession(user.user_id);
-      return ctx.reply('Тариф не найден для текущего месяца. Обратитесь к арендодателю.', keyboards.cancelKeyboard());
-    }
-    const result = calculateAccrual(readings, prevReadings, tariff, flat);
-    breakdown = result.breakdown;
-    total = result.total;
+  let result;
+  try {
+    result = await readingsLib.submitReadings({
+      flatId: sess.flatId,
+      values: readings,
+      submittedBy: user.user_id,
+      mk,
+      confirmGap: true,
+    });
+  } catch (e) {
+    session.clearSession(user.user_id);
+    return ctx.reply(e instanceof Error ? e.message : 'Не удалось сохранить показания.', keyboards.cancelKeyboard());
   }
 
-  const description = buildAccrualDescription(breakdown);
+  const description = result.description || '';
+  const total = result.total || 0;
+  const balance = result.balance || 0;
 
-  // Get tariff snapshot for the accrual
-  const snapshotTariff = sess.isInterval
-    ? await queries.getTariffForMonth(sess.flatId, mk)
-    : await queries.getTariffForMonth(sess.flatId, mk);
-  const tariffsSnapshot = {
-    water: snapshotTariff?.water || 0,
-    electricity_threshold1: snapshotTariff?.electricity_threshold1 || 150,
-    electricity_tariff1: snapshotTariff?.electricity_tariff1 || 0,
-    electricity_threshold2: snapshotTariff?.electricity_threshold2 || 800,
-    electricity_tariff2: snapshotTariff?.electricity_tariff2 || 0,
-    electricity_tariff3: snapshotTariff?.electricity_tariff3 || 0,
-    gas: snapshotTariff?.gas || 0,
-    tko: snapshotTariff?.tko || 0,
-    uk: snapshotTariff?.uk || 0,
-    caprepair: snapshotTariff?.caprepair || 0,
-    rent_enabled: flat.rent_enabled,
-    rent_amount: flat.rent_amount,
-  };
-
-  await queries.createAccrual(sess.flatId, mk, total, description, tariffsSnapshot, user.user_id);
-  const balance = await queries.getBalance(sess.flatId);
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'readings.submit',
+    entityType: 'flat',
+    entityId: sess.flatId,
+    flatId: sess.flatId,
+    summary: `Показания за ${result.month} по «${flat.name}»: начислено ${formatMoney(total)} (бот)`,
+    meta: {
+      month: result.month,
+      total,
+      balance,
+      readings,
+      is_interval: !!result.is_interval_month,
+      submitted_by_landlord: !!sess.isLandlord,
+      previous_month: result.previous_month,
+      gap_months: result.gap_months || null,
+      confirmed_gap: !!(result.gap_months && result.gap_months.length),
+      recalculated: result.recalculated,
+      source_flow: 'bot',
+    },
+    source: 'bot',
+  });
 
   // Notify submitter
-  let submitterMsg = `✅ Показания сохранены за ${mk}\n\n`;
+  let submitterMsg = `✅ Показания сохранены за ${result.month}\n\n`;
   submitterMsg += `Детализация начисления:\n${description}\n\n`;
   submitterMsg += `Итого начислено: ${formatMoney(total)}\n`;
   submitterMsg += `Текущий баланс: ${formatMoney(balance)}`;
+  submitterMsg += recalculatedSummary(result.recalculated, result.month);
   const replyKeyboard = sess.isLandlord ? keyboards.adminMainMenu(user.role) : keyboards.tenantMainMenu();
   await ctx.reply(submitterMsg, replyKeyboard);
 
@@ -375,10 +468,11 @@ async function finalizeReadings(ctx, user, bot) {
     try {
       let adminMsg = `📋 Новые показания от арендатора\n`;
       adminMsg += `Квартира: ${flat.name} (№${flat.id})\n`;
-      adminMsg += `Месяц: ${mk}\n\n`;
+      adminMsg += `Месяц: ${result.month}\n\n`;
       adminMsg += `Детализация:\n${description}\n\n`;
       adminMsg += `Итого начислено: ${formatMoney(total)}\n`;
       adminMsg += `Текущий баланс: ${formatMoney(balance)}`;
+      adminMsg += recalculatedSummary(result.recalculated, result.month);
       await bot.telegram.sendMessage(flat.admin_user_id, adminMsg, keyboards.payKeyboard());
     } catch (e) {
       // landlord may not have started bot yet
@@ -389,11 +483,12 @@ async function finalizeReadings(ctx, user, bot) {
   if (bot && sess.isLandlord) {
     try {
       const tenants = await queries.getTenantsForFlat(sess.flatId);
-      const tenantMsg = `📋 Арендодатель передал показания за ${mk}\n`
+      const tenantMsg = `📋 Арендодатель передал показания за ${result.month}\n`
         + `Квартира: ${flat.name} (№${flat.id})\n\n`
         + `Детализация:\n${description}\n\n`
         + `Итого начислено: ${formatMoney(total)}\n`
-        + `Текущий баланс: ${formatMoney(balance)}`;
+        + `Текущий баланс: ${formatMoney(balance)}`
+        + recalculatedSummary(result.recalculated, result.month);
       for (const tenant of tenants) {
         try { await bot.telegram.sendMessage(tenant.user_id, tenantMsg); } catch (e) { /* blocked bot */ }
       }
@@ -401,6 +496,16 @@ async function finalizeReadings(ctx, user, bot) {
   }
 
   session.clearSession(user.user_id);
+
+  // Backfill "поэтапно": move on to the next missing month (or finish at target).
+  if (sess.targetMonth && compareMonthKeys(result.month, sess.targetMonth) < 0) {
+    try {
+      const continued = await continueBackfillFlow(ctx, user, bot, sess, result.month);
+      if (!continued) {
+        await ctx.reply(`Все пропущенные месяцы до ${sess.targetMonth} заполнены. Показания за ${sess.targetMonth} сохранены.`);
+      }
+    } catch (e) { /* next step is optional */ }
+  }
 }
 
 async function tenantStats(ctx, user) {
@@ -458,6 +563,17 @@ async function confirmDeleteMe(ctx, user, bot) {
   const flatId = sess.flatId;
 
   await queries.deleteUser(user.user_id);
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'user.delete',
+    entityType: 'user',
+    entityId: user.user_id,
+    flatId: flatId || null,
+    summary: `Арендатор #${user.user_id} удалил свой аккаунт (бот)`,
+    meta: { self_delete: true },
+    source: 'bot',
+  });
 
   session.clearSession(user.user_id);
   await ctx.answerCbQuery('Аккаунт удалён');
@@ -489,6 +605,9 @@ module.exports = {
   tenantBalance,
   tenantStats,
   submitReadings,
+  chooseReadingMonth,
+  chooseGapAll,
+  chooseGapStep,
   handleReadingInput,
   confirmReading,
   retryReading,

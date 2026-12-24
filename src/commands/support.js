@@ -2,6 +2,7 @@
 const queries = require('../queries');
 const keyboards = require('../keyboards');
 const session = require('../session');
+const obs = require('../observability');
 
 const roleLabels = {
   tenant: 'Арендатор',
@@ -71,6 +72,20 @@ async function handleSupportInput(ctx, user, bot) {
     session.clearSession(user.user_id);
     return ctx.reply('Не удалось отправить обращение. Попробуйте позже.', getMainMenu(user));
   }
+
+  obs.logAudit({
+    actorId: user.user_id,
+    actorRole: user.role,
+    action: 'support.request',
+    entityType: 'user',
+    entityId: user.user_id,
+    flatId: user.flat_id || null,
+    summary: `Обращение в поддержку (${roleLabels[user.role] || user.role})`,
+    meta: {
+      kind: msg.photo ? 'photo' : msg.document ? 'document' : msg.video ? 'video' : msg.voice ? 'voice' : msg.audio ? 'audio' : msg.sticker ? 'sticker' : msg.text ? 'text' : 'other',
+    },
+    source: 'bot',
+  });
 
   session.clearSession(user.user_id);
   await ctx.reply(
